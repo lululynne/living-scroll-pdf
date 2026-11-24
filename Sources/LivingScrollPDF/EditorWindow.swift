@@ -349,7 +349,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     private func refreshCropButton() {
         let label = EditorCopy.cropSection
         let title = NSMutableAttributedString(string: label)
-        if !Membership.allows(.cropSection) {
+        if !Membership.allows(.cropSection, account: AccountManager.shared.account) {
             title.append(NSAttributedString(string: "  " + L("会员", "Pro"), attributes: [
                 .font: NSFont.systemFont(ofSize: 9, weight: .semibold), .foregroundColor: NSColor.secondaryLabelColor
             ]))
@@ -375,7 +375,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     @objc private func toggleCrop() {
         guard !isBusy, let window else { return }
         if cropOverlay != nil { endCrop(); return }
-        guard Membership.allows(.cropSection) else {
+        guard Membership.allows(.cropSection, account: AccountManager.shared.account) else {
             refreshCropButton()
             showMembership(in: window)
             return
@@ -417,7 +417,7 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
 
     @objc private func saveSection() {
         guard !isBusy, let window, let rows = cropOverlay?.selectedRows, rows.count >= CropSource.minimumHeight else { return }
-        guard Membership.allows(.cropSection) else {
+        guard Membership.allows(.cropSection, account: AccountManager.shared.account) else {
             endCrop()
             refreshCropButton()
             showMembership(in: window)
@@ -430,8 +430,10 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
             do {
                 let parent = try await saveCurrentEdits()
                 let original = self.original, library = self.library
+                let account = AccountManager.shared.account
                 result = await Task.detached(priority: .userInitiated) {
-                    try library.cropSection(of: parent, original: original, rows: rows)
+                    try library.cropSection(of: parent, original: original, rows: rows,
+                                            account: account)
                 }.result
             } catch { result = .failure(error) }
             window.endSheet(progress)

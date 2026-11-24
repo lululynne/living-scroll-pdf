@@ -161,6 +161,9 @@ final class CropSectionTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        #if DEBUG
+        Membership.setTestingSnapshot(nil)
+        #endif
         XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: [:]))
         setTestMembership(true, defaults: defaults)
         XCTAssertTrue(Membership.allows(.cropSection, defaults: defaults, environment: [:]))

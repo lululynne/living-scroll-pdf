@@ -59,7 +59,17 @@ type AccountRow = {
   member_until: string | null;
   membership_verified_at: number | null;
   membership_event_at: number | null;
+  membership_event_id: string | null;
   paddle_customer_id: string | null;
+};
+
+type SubscriptionRow = {
+  id: string;
+  account_id: string;
+  paddle_customer_id: string | null;
+  current_period_ends_at: string | null;
+  occurred_at: number;
+  event_id: string | null;
 };
 
 type SessionContext = {
@@ -155,6 +165,19 @@ export function serverDayFor(timestamp: number): string {
   return serverDay(timestamp);
 }
 
+function capturedAtSeconds(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.floor(value);
+  if (typeof value !== "string") return null;
+  const raw = value.trim();
+  if (!raw || raw.length > 80) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    return Number.isFinite(seconds) ? Math.floor(seconds) : null;
+  }
+  const milliseconds = Date.parse(raw);
+  return Number.isFinite(milliseconds) ? Math.floor(milliseconds / 1000) : null;
+}
+
 function rateLimitConfig(env: Env): { max: number; window: number } {
   const max = Number(env.AUTH_REQUEST_LIMIT || 5);
   const window = Number(env.AUTH_REQUEST_WINDOW_SECONDS || 900);
@@ -193,6 +216,8 @@ async function requestCode(
     return json({ error: "rate_limited" }, 429, origin);
   }
   const code = randomCode();
+  await env.DB.prepare("UPDATE auth_codes SET used_at = ? WHERE email = ? AND used_at IS NULL")
+    .bind(now, email).run();
   await env.DB.prepare(
     "INSERT INTO auth_codes (id, email, code_hash, attempts, expires_at, created_at) VALUES (?, ?, ?, 0, ?, ?)",
   ).bind(crypto.randomUUID(), email, await hashSecret(`${email}:${code}`, pepper(env)), now + CODE_TTL_SECONDS, now).run();
@@ -212,6 +237,9 @@ async function verifyCode(request: Request, env: Env, now: number, origin: strin
   const email = normalizeEmail(body?.email);
   const code = typeof body?.code === "string" ? body.code.trim() : "";
   if (!isEmail(email) || !/^\d{6}$/.test(code)) return json({ error: "invalid_code" }, 400, origin);
+  const emailLimited = await overRateLimit(env.DB, `verify:email:${await hashSecret(email, pepper(env))}`, now, env);
+  const ipLimited = await overRateLimit(env.DB, `verify:ip:${await hashSecret(clientIp(request), pepper(env))}`, now, env);
+  if (emailLimited || ipLimited) return json({ error: "rate_limited" }, 429, origin);
   const row = await env.DB.prepare(
     "SELECT id, code_hash, attempts, expires_at FROM auth_codes WHERE email = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1",
   ).bind(email).first<{ id: string; code_hash: string; attempts: number; expires_at: number }>();
@@ -220,12 +248,19 @@ async function verifyCode(request: Request, env: Env, now: number, origin: strin
   if (row.expires_at <= now) return json({ error: "code_expired" }, 400, origin);
   const expected = await hashSecret(`${email}:${code}`, pepper(env));
   if (expected !== row.code_hash) {
-    await env.DB.prepare("UPDATE auth_codes SET attempts = attempts + 1 WHERE id = ? AND used_at IS NULL")
-      .bind(row.id).run();
-    return json({ error: row.attempts + 1 >= CODE_MAX_ATTEMPTS ? "code_attempts_exceeded" : "invalid_code" }, row.attempts + 1 >= CODE_MAX_ATTEMPTS ? 429 : 400, origin);
+    const incremented = await env.DB.prepare(
+      "UPDATE auth_codes SET attempts = attempts + 1 WHERE id = ? AND used_at IS NULL AND attempts < ?",
+    )
+      .bind(row.id, CODE_MAX_ATTEMPTS).run();
+    if ((incremented.meta.changes ?? 0) !== 1) return json({ error: "code_attempts_exceeded" }, 429, origin);
+    const attempts = row.attempts + 1;
+    return json({ error: attempts >= CODE_MAX_ATTEMPTS ? "code_attempts_exceeded" : "invalid_code" },
+      attempts >= CODE_MAX_ATTEMPTS ? 429 : 400, origin);
   }
-  const marked = await env.DB.prepare("UPDATE auth_codes SET used_at = ? WHERE id = ? AND used_at IS NULL")
-    .bind(now, row.id).run();
+  const marked = await env.DB.prepare(
+    "UPDATE auth_codes SET used_at = ? WHERE id = ? AND used_at IS NULL AND attempts < ?",
+  )
+      .bind(now, row.id, CODE_MAX_ATTEMPTS).run();
   if ((marked.meta.changes ?? 0) !== 1) return json({ error: "invalid_code" }, 400, origin);
   const existing = await env.DB.prepare("SELECT id FROM accounts WHERE email = ?").bind(email).first<{ id: string }>();
   const accountId = existing?.id ?? crypto.randomUUID();
@@ -250,7 +285,7 @@ async function authenticate(request: Request, env: Env, now: number): Promise<Se
   const tokenHash = await hashSecret(token, pepper(env));
   const row = await env.DB.prepare(
     `SELECT a.id, a.email, a.plan, a.member_until, a.membership_verified_at,
-            a.membership_event_at, a.paddle_customer_id, s.expires_at, s.revoked_at
+            a.membership_event_at, a.membership_event_id, a.paddle_customer_id, s.expires_at, s.revoked_at
        FROM sessions s JOIN accounts a ON a.id = s.account_id
       WHERE s.token_hash = ? LIMIT 1`,
   ).bind(tokenHash).first<AccountRow & { expires_at: number; revoked_at: number | null }>();
@@ -288,7 +323,7 @@ async function me(request: Request, env: Env, now: number, origin: string): Prom
 
 async function accountById(db: D1Database, accountId: string): Promise<AccountRow | null> {
   return db.prepare(
-    "SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, paddle_customer_id FROM accounts WHERE id = ?",
+    "SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id, paddle_customer_id FROM accounts WHERE id = ?",
   ).bind(accountId).first<AccountRow>();
 }
 
@@ -325,11 +360,15 @@ async function consume(request: Request, env: Env, now: number, origin: string):
   const captureId = typeof body?.capture_id === "string" ? body.capture_id.trim() : "";
   if (!captureId || captureId.length > 200) return json({ error: "invalid_capture_id" }, 400, origin);
   const account = (await accountById(env.DB, session.account.id)) ?? session.account;
-  if (membershipIsActive(account, now)) return json({ ok: true, charged: false, me: await mePayload(env.DB, account, now) }, 200, origin);
+  if (membershipIsActive(account, now)) {
+    return json({ ok: true, charged: false, acknowledged_capture_ids: [captureId], me: await mePayload(env.DB, account, now) }, 200, origin);
+  }
   const day = serverDay(now);
   const prior = await env.DB.prepare("SELECT capture_id FROM usage_events WHERE account_id = ? AND capture_id = ?")
     .bind(account.id, captureId).first<{ capture_id: string }>();
-  if (prior) return json({ ok: true, charged: false, duplicate: true, me: await mePayload(env.DB, account, now) }, 200, origin);
+  if (prior) {
+    return json({ ok: true, charged: false, duplicate: true, acknowledged_capture_ids: [captureId], me: await mePayload(env.DB, account, now) }, 200, origin);
+  }
   const marker = randomToken(12);
   const results = await env.DB.batch([
     env.DB.prepare("INSERT OR IGNORE INTO usage_daily (account_id, server_day, used) VALUES (?, ?, 0)").bind(account.id, day),
@@ -349,10 +388,12 @@ async function consume(request: Request, env: Env, now: number, origin: string):
   if (updated !== 1) {
     const duplicate = await env.DB.prepare("SELECT capture_id FROM usage_events WHERE account_id = ? AND capture_id = ?")
       .bind(account.id, captureId).first<{ capture_id: string }>();
-    if (duplicate) return json({ ok: true, charged: false, duplicate: true, me: await mePayload(env.DB, account, now) }, 200, origin);
+    if (duplicate) {
+      return json({ ok: true, charged: false, duplicate: true, acknowledged_capture_ids: [captureId], me: await mePayload(env.DB, account, now) }, 200, origin);
+    }
     return json({ error: "daily_limit_reached", message: "今天的 5 次用完了，明天 0 点恢复，或升级会员无限次" }, 429, origin);
   }
-  return json({ ok: true, charged: true, me: await mePayload(env.DB, account, now) }, 200, origin);
+  return json({ ok: true, charged: true, acknowledged_capture_ids: [captureId], me: await mePayload(env.DB, account, now) }, 200, origin);
 }
 
 async function reconcile(request: Request, env: Env, now: number, origin: string): Promise<Response> {
@@ -360,19 +401,38 @@ async function reconcile(request: Request, env: Env, now: number, origin: string
   if (session instanceof Response) return session;
   const body = await readJson(request);
   const events = Array.isArray(body?.events) ? body.events : [];
-  const statements: D1PreparedStatement[] = [];
+  const acknowledgedCaptureIDs: string[] = [];
   for (const value of events.slice(0, 100)) {
     const event = asRecord(value);
     const captureId = stringValue(event.capture_id).trim();
-    const at = stringValue(event.at).trim();
-    if (!captureId || captureId.length > 200 || !at || at.length > 80) continue;
-    statements.push(env.DB.prepare(
-      "INSERT OR IGNORE INTO reconcile_events (account_id, capture_id, captured_at, received_at) VALUES (?, ?, ?, ?)",
-    ).bind(session.account.id, captureId, at, now));
+    const capturedAt = capturedAtSeconds(event.at);
+    if (!captureId || captureId.length > 200 || capturedAt === null) continue;
+    const capturedAtISO = new Date(capturedAt * 1000).toISOString();
+    const day = serverDay(capturedAt);
+    const marker = randomToken(12);
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        "INSERT OR IGNORE INTO reconcile_events (account_id, capture_id, captured_at, received_at) VALUES (?, ?, ?, ?)",
+      ).bind(session.account.id, captureId, capturedAtISO, now),
+      env.DB.prepare("INSERT OR IGNORE INTO usage_daily (account_id, server_day, used) VALUES (?, ?, 0)")
+        .bind(session.account.id, day),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO usage_events (account_id, capture_id, server_day, marker, recorded_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).bind(session.account.id, captureId, day, marker, capturedAt),
+      env.DB.prepare(
+        `UPDATE usage_daily SET used = used + 1
+           WHERE account_id = ? AND server_day = ?
+             AND EXISTS (SELECT 1 FROM usage_events WHERE account_id = ? AND capture_id = ? AND marker = ?)`,
+      ).bind(session.account.id, day, session.account.id, captureId, marker),
+    ]);
+    const inserted = results[2]?.meta.changes ?? 0;
+    const alreadyKnown = await env.DB.prepare("SELECT capture_id FROM usage_events WHERE account_id = ? AND capture_id = ?")
+      .bind(session.account.id, captureId).first<{ capture_id: string }>();
+    if (inserted === 1 || alreadyKnown) acknowledgedCaptureIDs.push(captureId);
   }
-  if (statements.length > 0) await env.DB.batch(statements);
   const account = (await accountById(env.DB, session.account.id)) ?? session.account;
-  return json({ ok: true, me: await mePayload(env.DB, account, now) }, 200, origin);
+  return json({ ok: true, acknowledged_capture_ids: [...new Set(acknowledgedCaptureIDs)], me: await mePayload(env.DB, account, now) }, 200, origin);
 }
 
 async function checkout(request: Request, env: Env, now: number, origin: string): Promise<Response> {
@@ -408,8 +468,10 @@ async function redeemCheckout(request: Request, env: Env, now: number, origin: s
     "SELECT ticket_hash, price_id, plan, custom_data, expires_at FROM checkout_tickets WHERE ticket_hash = ? AND used_at IS NULL",
   ).bind(ticketHash).first<{ ticket_hash: string; price_id: string; plan: BillingPlan; custom_data: string; expires_at: number }>();
   if (!row || row.expires_at <= now) return json({ error: "checkout_ticket_invalid" }, 410, origin);
-  const result = await env.DB.prepare("UPDATE checkout_tickets SET used_at = ? WHERE ticket_hash = ? AND used_at IS NULL AND expires_at > ?")
-    .bind(now, ticketHash, now).run();
+  const source = stringValue(body?.source).trim().slice(0, 120) || request.headers.get("Origin")?.slice(0, 120) || "checkout-redeem";
+  const result = await env.DB.prepare(
+    "UPDATE checkout_tickets SET used_at = ?, redeemed_source = ? WHERE ticket_hash = ? AND used_at IS NULL AND expires_at > ?",
+  ).bind(now, source, ticketHash, now).run();
   if ((result.meta.changes ?? 0) !== 1) return json({ error: "checkout_ticket_invalid" }, 410, origin);
   let customData: unknown;
   try { customData = JSON.parse(row.custom_data); } catch { customData = {}; }
@@ -449,67 +511,95 @@ async function paddleWebhook(request: Request, env: Env, now: number, origin: st
   }
   const id = await eventId(event, raw);
   const occurred = occurredAtSeconds(event.occurred_at, now);
-  const inserted = await env.DB.prepare(
-    "INSERT OR IGNORE INTO webhook_events (event_id, event_type, occurred_at, received_at) VALUES (?, ?, ?, ?)",
-  ).bind(id, stringValue(event.event_type), occurred, now).run();
-  if ((inserted.meta.changes ?? 0) !== 1) return json({ ok: true, duplicate: true }, 200, origin);
   const eventType = stringValue(event.event_type);
+  const existing = await env.DB.prepare("SELECT event_id FROM webhook_events WHERE event_id = ?").bind(id).first<{ event_id: string }>();
+  if (existing) return json({ ok: true, duplicate: true }, 200, origin);
   const data = asRecord(event.data);
   if (SUPPORTED_PADDLE_EVENTS.has(eventType)) {
-    await applyPaddleMembership(eventType, data, occurred, now, env, services);
+    const applied = await applyPaddleMembership(id, eventType, data, occurred, now, env, services);
+    if (!applied) return json({ error: "webhook_retry" }, 503, origin);
   }
+  const inserted = await env.DB.prepare(
+    "INSERT OR IGNORE INTO webhook_events (event_id, event_type, occurred_at, received_at) VALUES (?, ?, ?, ?)",
+  ).bind(id, eventType, occurred, now).run();
+  if ((inserted.meta.changes ?? 0) !== 1) return json({ ok: true, duplicate: true }, 200, origin);
   return json({ ok: true }, 200, origin);
 }
 
 async function applyPaddleMembership(
+  eventID: string,
   eventType: string,
   data: Record<string, unknown>,
   occurred: number,
   now: number,
   env: Env,
   services: WorkerServices,
-): Promise<void> {
+): Promise<boolean> {
   const priceId = firstPriceId(data);
   const plan = planForPrice(env, priceId);
   if (!plan) {
-    await logWebhook(env.DB, stringValue(data.id), "unknown_price", JSON.stringify({ eventType, priceId }), now);
-    return;
+    await logWebhook(env.DB, eventID, "unknown_price", JSON.stringify({ eventType, priceId }), now);
+    return true;
   }
   const subscriptionId = stringValue(data.subscription_id) || stringValue(data.id) || `transaction:${stringValue(data.id)}`;
+  const deleted = await env.DB.prepare("SELECT subscription_id FROM deleted_paddle_subscriptions WHERE subscription_id = ?")
+    .bind(subscriptionId).first<{ subscription_id: string }>();
+  if (deleted) {
+    await logWebhook(env.DB, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now);
+    return true;
+  }
+  const existingSubscription = await env.DB.prepare(
+    `SELECT id, account_id, paddle_customer_id, current_period_ends_at, occurred_at, event_id
+       FROM subscriptions WHERE id = ? AND source = 'paddle'`,
+  ).bind(subscriptionId).first<SubscriptionRow>();
   const customerId = customerIdOf(data);
   let email = emailOf(data);
   if (!email && customerId) {
     const client = services.paddleClient ?? new FetchPaddleClient(env.PADDLE_API_KEY || "", env.PADDLE_API_BASE || "https://api.paddle.com");
     try { email = await client.getCustomerEmail(customerId); } catch (error) {
-      await logWebhook(env.DB, subscriptionId, "customer_lookup_failed", JSON.stringify({ error: String(error) }), now);
+      await logWebhook(env.DB, eventID, "customer_lookup_failed", JSON.stringify({ error: String(error) }), now);
     }
   }
-  const account = await findAccount(env.DB, customAccountId(data), email);
+  const account = await findAccount(env.DB, subscriptionId, existingSubscription?.account_id ?? null,
+                                    customAccountId(data), priceId ?? "", email, customerId);
   if (!account) {
-    await logWebhook(env.DB, subscriptionId, "account_not_found", JSON.stringify({ eventType, email }), now);
-    return;
+    await logWebhook(env.DB, eventID, "account_not_found", JSON.stringify({ eventType, email, subscriptionId }), now);
+    return false;
   }
   const endsAt = periodEndsAt(data);
   if (!endsAt) {
-    await logWebhook(env.DB, subscriptionId, "missing_billing_period", JSON.stringify({ eventType }), now);
-    return;
+    await logWebhook(env.DB, eventID, "missing_billing_period", JSON.stringify({ eventType }), now);
+    return false;
   }
   const endSeconds = Math.floor(Date.parse(endsAt) / 1000);
-  const member = endSeconds > now;
+  if (!Number.isFinite(endSeconds)) {
+    await logWebhook(env.DB, eventID, "invalid_billing_period", JSON.stringify({ eventType, endsAt }), now);
+    return false;
+  }
+  const sameSubscription = existingSubscription?.id === subscriptionId;
+  const endingEvent = eventType === "subscription.canceled" || eventType === "subscription.paused"
+    || eventType === "subscription.past_due" || endSeconds <= now;
+  const priorEndSeconds = account.member_until ? Math.floor(Date.parse(account.member_until) / 1000) : 0;
+  const effectiveEndSeconds = endingEvent && sameSubscription ? endSeconds : Math.max(priorEndSeconds, endSeconds);
+  const effectiveEndsAt = effectiveEndSeconds === endSeconds ? endsAt : new Date(effectiveEndSeconds * 1000).toISOString();
+  const member = effectiveEndSeconds > now;
   const status = stringValue(data.status) || eventType.slice("subscription.".length) || "completed";
-  const customer = customerId ?? account.paddle_customer_id;
+  const customer = account.paddle_customer_id ?? customerId;
   const accountUpdate = await env.DB.prepare(
     `UPDATE accounts
-        SET plan = ?, member_until = ?, membership_verified_at = ?, membership_event_at = ?,
+        SET plan = ?, member_until = ?, membership_verified_at = ?, membership_event_at = ?, membership_event_id = ?,
             paddle_customer_id = COALESCE(?, paddle_customer_id), updated_at = ?
-      WHERE id = ? AND (membership_event_at IS NULL OR membership_event_at < ?)`,
-  ).bind(member ? "member" : "free", endsAt, now, occurred, customer, now, account.id, occurred).run();
-  if ((accountUpdate.meta.changes ?? 0) !== 1) return;
+      WHERE id = ? AND (
+        membership_event_at IS NULL OR membership_event_at < ?
+        OR (membership_event_at = ? AND COALESCE(membership_event_id, '') < ?)
+      )`,
+  ).bind(member ? "member" : "free", effectiveEndsAt, now, occurred, eventID, customer, now,
+    account.id, occurred, occurred, eventID).run();
   await env.DB.prepare(
     `INSERT INTO subscriptions
       (id, account_id, source, original_transaction_id, paddle_customer_id, price_id, status,
-       current_period_ends_at, occurred_at, updated_at)
-     VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?)
+       current_period_ends_at, occurred_at, updated_at, event_id)
+     VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        account_id = excluded.account_id,
        paddle_customer_id = excluded.paddle_customer_id,
@@ -517,20 +607,52 @@ async function applyPaddleMembership(
        status = excluded.status,
        current_period_ends_at = excluded.current_period_ends_at,
        occurred_at = excluded.occurred_at,
-       updated_at = excluded.updated_at
-     WHERE excluded.occurred_at > subscriptions.occurred_at`,
-  ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now).run();
+       updated_at = excluded.updated_at,
+       event_id = excluded.event_id
+     WHERE excluded.occurred_at > subscriptions.occurred_at
+        OR (excluded.occurred_at = subscriptions.occurred_at
+            AND excluded.event_id > COALESCE(subscriptions.event_id, ''))`,
+  ).bind(subscriptionId, account.id, customer, priceId, status, effectiveEndsAt, occurred, now, eventID).run();
+  return true;
 }
 
-async function findAccount(db: D1Database, accountId: string | null, email: string | null): Promise<AccountRow | null> {
-  if (accountId) {
-    const byId = await accountById(db, accountId);
-    if (byId) return byId;
+async function findAccount(
+  db: D1Database,
+  subscriptionId: string,
+  subscriptionAccountID: string | null,
+  customAccountID: string | null,
+  priceId: string,
+  email: string | null,
+  customerId: string | null,
+): Promise<AccountRow | null> {
+  if (subscriptionAccountID) {
+    const bySubscription = await accountById(db, subscriptionAccountID);
+    if (bySubscription) return bySubscription;
   }
-  if (email) return db.prepare(
-    "SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, paddle_customer_id FROM accounts WHERE email = ?",
+  if (customAccountID) {
+    const ticket = await db.prepare(
+      `SELECT account_id FROM checkout_tickets
+        WHERE account_id = ? AND price_id = ? AND used_at IS NOT NULL AND redeemed_source IS NOT NULL
+        ORDER BY used_at DESC LIMIT 1`,
+    ).bind(customAccountID, priceId).first<{ account_id: string }>();
+    if (ticket?.account_id === customAccountID) {
+      const byTicket = await accountById(db, customAccountID);
+      if (byTicket) return byTicket;
+    }
+  }
+  if (!email) return null;
+  const byEmail = await db.prepare(
+    "SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id, paddle_customer_id FROM accounts WHERE email = ?",
   ).bind(email).first<AccountRow>();
-  return null;
+  if (!byEmail) return null;
+  if (byEmail.paddle_customer_id && byEmail.paddle_customer_id !== customerId) return null;
+  const bound = await db.prepare(
+    `SELECT paddle_customer_id FROM subscriptions
+      WHERE account_id = ? AND source = 'paddle' AND id <> ? AND paddle_customer_id IS NOT NULL
+      ORDER BY occurred_at DESC LIMIT 1`,
+  ).bind(byEmail.id, subscriptionId).first<{ paddle_customer_id: string }>();
+  if (bound && bound.paddle_customer_id !== customerId) return null;
+  return byEmail;
 }
 
 async function logWebhook(db: D1Database, eventIdValue: string, kind: string, detail: string, now: number): Promise<void> {
@@ -556,11 +678,17 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
       }
     }
   }
+  const tombstones = subscriptions.results.map((subscription) => env.DB.prepare(
+    `INSERT OR REPLACE INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(subscription.id, session.account.id, session.account.email, now));
   await env.DB.batch([
+    ...tombstones,
     env.DB.prepare("DELETE FROM reconcile_events WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM usage_events WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM usage_daily WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM checkout_tickets WHERE account_id = ?").bind(session.account.id),
+    env.DB.prepare("DELETE FROM auth_codes WHERE email = ?").bind(session.account.email),
     env.DB.prepare("DELETE FROM subscriptions WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM sessions WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(session.account.id),

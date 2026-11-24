@@ -17,6 +17,72 @@ struct AccountSnapshot: Codable, Equatable {
              todayLimit = "today_limit", todayRemaining = "today_remaining", serverDay = "server_day"
     }
 
+    init(accountID: String, email: String, plan: String, memberUntil: Date?, membershipVerifiedAt: Date?,
+         todayUsed: Int, todayLimit: Int?, todayRemaining: Int?, serverDay: String) {
+        self.accountID = accountID
+        self.email = email
+        self.plan = plan
+        self.memberUntil = memberUntil
+        self.membershipVerifiedAt = membershipVerifiedAt
+        self.todayUsed = todayUsed
+        self.todayLimit = todayLimit
+        self.todayRemaining = todayRemaining
+        self.serverDay = serverDay
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try container.decode(String.self, forKey: .accountID)
+        email = try container.decode(String.self, forKey: .email)
+        plan = try container.decode(String.self, forKey: .plan)
+        memberUntil = Self.decodeDate(container, forKey: .memberUntil)
+        membershipVerifiedAt = Self.decodeDate(container, forKey: .membershipVerifiedAt)
+        todayUsed = try container.decodeIfPresent(Int.self, forKey: .todayUsed) ?? 0
+        todayLimit = try container.decodeIfPresent(Int.self, forKey: .todayLimit)
+        todayRemaining = try container.decodeIfPresent(Int.self, forKey: .todayRemaining)
+        serverDay = try container.decodeIfPresent(String.self, forKey: .serverDay) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(accountID, forKey: .accountID)
+        try container.encode(email, forKey: .email)
+        try container.encode(plan, forKey: .plan)
+        try Self.encodeDate(memberUntil, into: &container, forKey: .memberUntil, asISO8601: true)
+        try Self.encodeDate(membershipVerifiedAt, into: &container, forKey: .membershipVerifiedAt, asISO8601: false)
+        try container.encode(todayUsed, forKey: .todayUsed)
+        try container.encodeIfPresent(todayLimit, forKey: .todayLimit)
+        try container.encodeIfPresent(todayRemaining, forKey: .todayRemaining)
+        try container.encode(serverDay, forKey: .serverDay)
+    }
+
+    private static func decodeDate(_ container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Date? {
+        if let string = try? container.decode(String.self, forKey: key) {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter.date(from: string) ?? ISO8601DateFormatter().date(from: string)
+        }
+        if let timestamp = try? container.decode(Double.self, forKey: key) {
+            return Date(timeIntervalSince1970: timestamp)
+        }
+        return nil
+    }
+
+    private static func encodeDate(_ date: Date?, into container: inout KeyedEncodingContainer<CodingKeys>,
+                                   forKey key: CodingKeys, asISO8601: Bool) throws {
+        guard let date else {
+            try container.encodeNil(forKey: key)
+            return
+        }
+        if asISO8601 {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            try container.encode(formatter.string(from: date), forKey: key)
+        } else {
+            try container.encode(date.timeIntervalSince1970, forKey: key)
+        }
+    }
+
     var isMember: Bool { plan == "member" }
 }
 
@@ -32,6 +98,14 @@ enum Membership {
     static let planKey = "account.plan"
     static let memberUntilKey = "account.memberUntil"
     static let verifiedAtKey = "account.membershipVerifiedAt"
+
+    #if DEBUG
+    private static var testingSnapshot: AccountSnapshot?
+
+    static func setTestingSnapshot(_ snapshot: AccountSnapshot?) {
+        testingSnapshot = snapshot
+    }
+    #endif
 
     /// The server's last successful account response is mirrored as non-secret
     /// metadata. The session token itself lives only in Keychain.
@@ -62,6 +136,7 @@ enum Membership {
     }
 
     static func allows(_ feature: Feature, defaults: UserDefaults = .standard,
+                       account: AccountSnapshot? = nil,
                        environment: [String: String] = ProcessInfo.processInfo.environment,
                        now: Date = Date()) -> Bool {
         switch feature {
@@ -71,13 +146,17 @@ enum Membership {
                 return ["1", "true", "yes", "on"].contains(override.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             }
             #endif
-            guard defaults.string(forKey: planKey) == "member" else { return false }
-            if let until = defaults.object(forKey: memberUntilKey) as? Double,
-               now.timeIntervalSince1970 < until { return true }
-            if let verified = defaults.object(forKey: verifiedAtKey) as? Double,
-               now.timeIntervalSince1970 < verified + offlineGrace { return true }
-            return false
+            #if DEBUG
+            return allowsSnapshot(account ?? testingSnapshot, now: now)
+            #else
+            return allowsSnapshot(account, now: now)
+            #endif
         }
+    }
+
+    static func isActiveMember(_ snapshot: AccountSnapshot?, now: Date = Date()) -> Bool {
+        guard let snapshot, snapshot.isMember, let until = snapshot.memberUntil else { return false }
+        return until > now
     }
 
     static func allowsSnapshot(_ snapshot: AccountSnapshot?, now: Date = Date()) -> Bool {

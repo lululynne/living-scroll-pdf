@@ -109,20 +109,20 @@ struct AccountAPI {
         _ = try await send(path: "/auth/logout", method: "POST", body: nil, token: token, response: EmptyResponse.self)
     }
 
-    func consume(token: String, captureID: String) async throws -> AccountSnapshot {
+    func consume(token: String, captureID: String) async throws -> UsageResponse {
         let response: UsageResponse
         do {
             response = try await send(path: "/usage/consume", method: "POST", body: ["capture_id": captureID], token: token, response: UsageResponse.self)
         } catch AccountAPIError.requestFailed(let message) where message == "daily_limit_reached" {
             throw AccountAPIError.dailyLimit
         }
-        return response.account
+        return response
     }
 
-    func reconcile(token: String, events: [OfflineCaptureEvent]) async throws -> AccountSnapshot {
+    func reconcile(token: String, events: [OfflineCaptureEvent]) async throws -> UsageResponse {
         let data = try JSONEncoder().encode(ReconcileRequest(events: events))
         let response: UsageResponse = try await send(path: "/usage/reconcile", method: "POST", body: data, token: token, response: UsageResponse.self)
-        return response.account
+        return response
     }
 
     func checkout(token: String, plan: String) async throws -> CheckoutInfo {
@@ -193,42 +193,23 @@ private struct VerifyResponse: Decodable {
     }
 }
 
-private struct UsageResponse: Decodable {
+struct UsageResponse: Decodable {
     let account: AccountSnapshot
-    enum CodingKeys: String, CodingKey { case me }
+    let acknowledgedCaptureIDs: Set<String>
+    enum CodingKeys: String, CodingKey {
+        case me
+        case acknowledgedCaptureIDs = "acknowledged_capture_ids"
+    }
     init(from decoder: Decoder) throws {
-        account = try decoder.container(keyedBy: CodingKeys.self).decode(AccountSnapshot.self, forKey: .me)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        account = try container.decode(AccountSnapshot.self, forKey: .me)
+        acknowledgedCaptureIDs = Set(try container.decodeIfPresent([String].self, forKey: .acknowledgedCaptureIDs) ?? [])
     }
 }
 
 private struct ReconcileRequest: Encodable { let events: [OfflineCaptureEvent] }
 
 private struct PortalResponse: Decodable { let url: URL }
-
-extension AccountSnapshot {
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        accountID = try c.decode(String.self, forKey: .accountID)
-        email = try c.decode(String.self, forKey: .email)
-        plan = try c.decode(String.self, forKey: .plan)
-        memberUntil = Self.date(from: try c.decodeIfPresent(String.self, forKey: .memberUntil))
-        if let timestamp = try c.decodeIfPresent(Double.self, forKey: .membershipVerifiedAt) {
-            membershipVerifiedAt = Date(timeIntervalSince1970: timestamp)
-        } else { membershipVerifiedAt = nil }
-        todayUsed = try c.decodeIfPresent(Int.self, forKey: .todayUsed) ?? 0
-        todayLimit = try c.decodeIfPresent(Int.self, forKey: .todayLimit)
-        todayRemaining = try c.decodeIfPresent(Int.self, forKey: .todayRemaining)
-        serverDay = try c.decodeIfPresent(String.self, forKey: .serverDay) ?? ""
-    }
-
-    private static func date(from string: String?) -> Date? {
-        guard let string else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: string) ?? ISO8601DateFormatter().date(from: string)
-    }
-
-}
 
 protocol AccountSessionStore {
     func load() -> AccountSession?
@@ -287,33 +268,142 @@ struct OfflineCaptureEvent: Codable, Equatable {
     let captureID: String
     let at: Date
     enum CodingKeys: String, CodingKey { case captureID = "capture_id", at }
+
+    init(captureID: String, at: Date) {
+        self.captureID = captureID
+        self.at = at
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        captureID = try container.decode(String.self, forKey: .captureID)
+        if let string = try? container.decode(String.self, forKey: .at),
+           let date = Self.date(from: string) {
+            at = date
+        } else if let timestamp = try? container.decode(Double.self, forKey: .at) {
+            at = Date(timeIntervalSince1970: timestamp)
+        } else if let timestamp = try? container.decode(Int.self, forKey: .at) {
+            at = Date(timeIntervalSince1970: Double(timestamp))
+        } else {
+            throw DecodingError.dataCorruptedError(forKey: .at, in: container, debugDescription: "Invalid capture timestamp")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(captureID, forKey: .captureID)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        try container.encode(formatter.string(from: at), forKey: .at)
+    }
+
+    private static func date(from string: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: string) ?? ISO8601DateFormatter().date(from: string)
+    }
+}
+
+protocol UsageLedgerStore {
+    func load(namespace: String) -> Data?
+    @discardableResult func save(_ data: Data, namespace: String) -> Bool
+    func remove(namespace: String)
+}
+
+final class KeychainUsageLedgerStore: UsageLedgerStore {
+    private let service: String
+
+    init(service: String = "com.mymomentsmaker.LivingScrollPDF.usage") {
+        self.service = service
+    }
+
+    func load(namespace: String) -> Data? {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: namespace,
+                                    kSecReturnData as String: true,
+                                    kSecMatchLimit as String: kSecMatchLimitOne]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    @discardableResult
+    func save(_ data: Data, namespace: String) -> Bool {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: namespace]
+        SecItemDelete(query as CFDictionary)
+        var attributes = query
+        attributes[kSecValueData as String] = data
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+    }
+
+    func remove(namespace: String) {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: namespace]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+final class MemoryUsageLedgerStore: UsageLedgerStore {
+    private var values: [String: Data] = [:]
+
+    func load(namespace: String) -> Data? { values[namespace] }
+
+    @discardableResult
+    func save(_ data: Data, namespace: String) -> Bool {
+        values[namespace] = data
+        return true
+    }
+
+    func remove(namespace: String) { values.removeValue(forKey: namespace) }
+}
+
+private struct UsageLedgerState: Codable {
+    var ownerID: String?
+    var serverDay: String
+    var used: Int
+    var pending: [OfflineCaptureEvent]
+    var lastSeenAt: Date?
 }
 
 final class LocalUsageLedger {
     static let dailyLimit = 5
-    private let defaults: UserDefaults
-    private let dayKey: String
-    private let usedKey: String
-    private let pendingKey: String
-    private let ownerKey: String
+    private let store: UsageLedgerStore
+    private let namespace: String
     private(set) var ownerID: String?
     private(set) var serverDay: String
     private(set) var used: Int
     private(set) var pending: [OfflineCaptureEvent]
+    private var lastSeenAt: Date?
 
-    init(defaults: UserDefaults = .standard, namespace: String = "account.usage") {
-        self.defaults = defaults
-        dayKey = "\(namespace).day"
-        usedKey = "\(namespace).used"
-        pendingKey = "\(namespace).pending"
-        ownerKey = "\(namespace).owner"
-        ownerID = defaults.string(forKey: ownerKey)
-        serverDay = defaults.string(forKey: dayKey) ?? ""
-        used = defaults.integer(forKey: usedKey)
-        if let data = defaults.data(forKey: pendingKey), let events = try? JSONDecoder().decode([OfflineCaptureEvent].self, from: data) {
-            pending = events
-        } else { pending = [] }
-        resetIfDayChanged(now: Date())
+    init(defaults: UserDefaults = .standard, namespace: String = "account.usage",
+         store: UsageLedgerStore? = nil, now: Date = Date()) {
+        self.store = store ?? KeychainUsageLedgerStore()
+        self.namespace = namespace
+        if let data = self.store.load(namespace: namespace), let state = try? JSONDecoder().decode(UsageLedgerState.self, from: data) {
+            ownerID = state.ownerID
+            serverDay = state.serverDay
+            used = max(0, state.used)
+            pending = state.pending
+            lastSeenAt = state.lastSeenAt
+        } else if let legacy = Self.legacyState(defaults: defaults, namespace: namespace) {
+            ownerID = legacy.ownerID
+            serverDay = legacy.serverDay
+            used = max(0, legacy.used)
+            pending = legacy.pending
+            lastSeenAt = nil
+            if persist() { Self.clearLegacy(defaults: defaults, namespace: namespace) }
+        } else {
+            ownerID = nil
+            serverDay = ""
+            used = 0
+            pending = []
+            lastSeenAt = nil
+        }
+        resetIfDayChanged(now: now)
     }
 
     var remaining: Int { max(0, Self.dailyLimit - used) }
@@ -331,25 +421,21 @@ final class LocalUsageLedger {
         persist()
     }
 
-    func reconcile(serverDay: String, serverUsed: Int) {
-        self.serverDay = serverDay
-        used = max(0, min(Self.dailyLimit, serverUsed))
-        pending.removeAll()
-        persist()
+    func reconcile(serverDay: String, serverUsed: Int, acknowledgedCaptureIDs: Set<String> = []) {
+        applyServer(serverDay: serverDay, serverUsed: serverUsed, acknowledgedCaptureIDs: acknowledgedCaptureIDs)
     }
 
     func bind(accountID: String, serverDay: String, serverUsed: Int) {
         let accountChanged = ownerID != accountID
-        let dayChanged = self.serverDay != serverDay
         ownerID = accountID
-        self.serverDay = serverDay
         if accountChanged {
             pending.removeAll()
-            used = max(0, min(Self.dailyLimit, serverUsed))
-        } else if pending.isEmpty {
-            used = max(0, min(Self.dailyLimit, serverUsed))
-        } else if dayChanged {
-            used = 0
+            self.serverDay = serverDay
+            used = max(0, serverUsed)
+            lastSeenAt = nil
+        } else {
+            applyServer(serverDay: serverDay, serverUsed: serverUsed, acknowledgedCaptureIDs: [])
+            return
         }
         persist()
     }
@@ -359,21 +445,66 @@ final class LocalUsageLedger {
         persist()
     }
 
-    private func resetIfDayChanged(now: Date) {
-        let day = Self.serverDay(for: now)
-        guard serverDay != day else { return }
-        serverDay = day
-        used = 0
+    func acknowledge(_ captureIDs: Set<String>) {
+        guard !captureIDs.isEmpty else { return }
+        pending.removeAll { captureIDs.contains($0.captureID) }
         persist()
     }
 
-    private func persist() {
-        defaults.set(serverDay, forKey: dayKey)
-        defaults.set(used, forKey: usedKey)
-        if let ownerID { defaults.set(ownerID, forKey: ownerKey) }
-        else { defaults.removeObject(forKey: ownerKey) }
-        if let data = try? JSONEncoder().encode(pending) { defaults.set(data, forKey: pendingKey) }
-        else { defaults.removeObject(forKey: pendingKey) }
+    private func resetIfDayChanged(now: Date) {
+        let day = Self.serverDay(for: now)
+        if let lastSeenAt, now < lastSeenAt { return }
+        if serverDay.isEmpty {
+            serverDay = day
+        } else if day > serverDay {
+            serverDay = day
+            used = 0
+        }
+        if self.lastSeenAt == nil || now > self.lastSeenAt! {
+            self.lastSeenAt = now
+        }
+        persist()
+    }
+
+    private func applyServer(serverDay: String, serverUsed: Int, acknowledgedCaptureIDs: Set<String>) {
+        pending.removeAll { acknowledgedCaptureIDs.contains($0.captureID) }
+        if self.serverDay.isEmpty || serverDay > self.serverDay {
+            self.serverDay = serverDay
+            used = max(0, serverUsed)
+        } else {
+            used = max(used, max(0, serverUsed))
+        }
+        persist()
+    }
+
+    @discardableResult
+    private func persist() -> Bool {
+        guard let data = try? JSONEncoder().encode(UsageLedgerState(ownerID: ownerID, serverDay: serverDay,
+                                                                      used: used, pending: pending, lastSeenAt: lastSeenAt)) else {
+            return false
+        }
+        return store.save(data, namespace: namespace)
+    }
+
+    private static func legacyState(defaults: UserDefaults, namespace: String) -> UsageLedgerState? {
+        let dayKey = "\(namespace).day", usedKey = "\(namespace).used", pendingKey = "\(namespace).pending", ownerKey = "\(namespace).owner"
+        guard defaults.object(forKey: dayKey) != nil || defaults.object(forKey: usedKey) != nil || defaults.object(forKey: pendingKey) != nil else {
+            return nil
+        }
+        let pending: [OfflineCaptureEvent]
+        if let data = defaults.data(forKey: pendingKey), let events = try? JSONDecoder().decode([OfflineCaptureEvent].self, from: data) {
+            pending = events
+        } else {
+            pending = []
+        }
+        return UsageLedgerState(ownerID: defaults.string(forKey: ownerKey), serverDay: defaults.string(forKey: dayKey) ?? "",
+                                used: defaults.integer(forKey: usedKey), pending: pending, lastSeenAt: nil)
+    }
+
+    private static func clearLegacy(defaults: UserDefaults, namespace: String) {
+        for key in ["\(namespace).day", "\(namespace).used", "\(namespace).pending", "\(namespace).owner"] {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     static func serverDay(for date: Date) -> String {
@@ -383,6 +514,58 @@ final class LocalUsageLedger {
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: date)
+    }
+}
+
+protocol PendingLogoutStore {
+    func load() -> [String]
+    @discardableResult func save(_ tokens: [String]) -> Bool
+}
+
+final class KeychainPendingLogoutStore: PendingLogoutStore {
+    private let service: String
+    private let account: String
+
+    init(service: String = "com.mymomentsmaker.LivingScrollPDF", account: String = "pending-logouts") {
+        self.service = service
+        self.account = account
+    }
+
+    func load() -> [String] {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: account,
+                                    kSecReturnData as String: true,
+                                    kSecMatchLimit as String: kSecMatchLimitOne]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let tokens = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return tokens
+    }
+
+    @discardableResult
+    func save(_ tokens: [String]) -> Bool {
+        guard let data = try? JSONEncoder().encode(tokens) else { return false }
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: account]
+        SecItemDelete(query as CFDictionary)
+        var attributes = query
+        attributes[kSecValueData as String] = data
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+    }
+}
+
+final class MemoryPendingLogoutStore: PendingLogoutStore {
+    private(set) var tokens: [String] = []
+
+    func load() -> [String] { tokens }
+
+    @discardableResult
+    func save(_ tokens: [String]) -> Bool {
+        self.tokens = tokens
+        return true
     }
 }
 
@@ -396,14 +579,17 @@ final class AccountManager {
     private let api: AccountAPI
     private let ledger: LocalUsageLedger
     private let defaults: UserDefaults
+    private let logoutQueue: PendingLogoutStore
     private(set) var session: AccountSession?
 
     init(store: AccountSessionStore = KeychainSessionStore(), api: AccountAPI = AccountAPI(),
-         ledger: LocalUsageLedger = LocalUsageLedger(), defaults: UserDefaults = .standard) {
+         ledger: LocalUsageLedger = LocalUsageLedger(), defaults: UserDefaults = .standard,
+         logoutQueue: PendingLogoutStore = KeychainPendingLogoutStore()) {
         self.store = store
         self.api = api
         self.ledger = ledger
         self.defaults = defaults
+        self.logoutQueue = logoutQueue
     }
 
     var account: AccountSnapshot? { session?.account }
@@ -422,21 +608,20 @@ final class AccountManager {
         store.save(value)
         Membership.updateMirror(value.account, defaults: defaults)
         ledger.bind(accountID: value.account.accountID, serverDay: value.account.serverDay, serverUsed: value.account.todayUsed)
+        await flushPendingLogouts()
         await reconcilePending()
         notify()
     }
 
     func canStartCapture() async -> CapturePermission {
-        guard let session else { return .needsLogin }
-        if Membership.allowsSnapshot(session.account) { return .allowed }
-        if ledger.canStartCapture(isMember: false) { return .allowed }
+        guard self.session != nil else { return .needsLogin }
         do {
             try await refresh()
             guard let refreshed = self.session else { return .needsLogin }
-            return Membership.allowsSnapshot(refreshed.account) || ledger.canStartCapture(isMember: false) ? .allowed : .dailyLimit
+            return Membership.isActiveMember(refreshed.account) || ledger.canStartCapture(isMember: false) ? .allowed : .dailyLimit
         } catch {
             if self.session == nil { return .needsLogin }
-            return ledger.canStartCapture(isMember: false) ? .allowed : .dailyLimit
+            return Membership.allowsSnapshot(self.session?.account) || ledger.canStartCapture(isMember: false) ? .allowed : .dailyLimit
         }
     }
 
@@ -449,34 +634,22 @@ final class AccountManager {
             clear()
             throw AccountAPIError.unauthorized
         }
-        let updated = remote
-        self.session = AccountSession(token: session.token, expiresAt: session.expiresAt, account: updated)
-        store.save(self.session!)
-        Membership.updateMirror(updated, defaults: defaults)
-        if ledger.pending.isEmpty {
-            ledger.reconcile(serverDay: updated.serverDay, serverUsed: updated.todayUsed)
-        } else {
-            await reconcilePending()
-            if ledger.pending.isEmpty {
-                notify()
-                return
-            }
-        }
+        apply(remote)
+        await reconcilePending()
         notify()
     }
 
     func recordSuccessfulCapture(_ captureID: String) async {
         guard let session else { return }
-        let member = Membership.allowsSnapshot(session.account)
-        if !member { ledger.recordSuccess(captureID: captureID) }
+        if !Membership.isActiveMember(session.account) { ledger.recordSuccess(captureID: captureID) }
         do {
-            let remote = try await api.consume(token: session.token, captureID: captureID)
-            apply(remote)
+            let response = try await api.consume(token: session.token, captureID: captureID)
+            apply(response.account, acknowledgedCaptureIDs: response.acknowledgedCaptureIDs)
             await reconcilePending()
         } catch AccountAPIError.unauthorized {
             clear()
         } catch AccountAPIError.dailyLimit {
-            try? await refresh()
+            syncLocalUsage()
         } catch {
             syncLocalUsage()
         }
@@ -489,7 +662,17 @@ final class AccountManager {
     }
 
     func logout() async {
-        if let token = session?.token { try? await api.logout(token: token) }
+        if let token = session?.token {
+            do {
+                try await api.logout(token: token)
+            } catch AccountAPIError.unauthorized {
+                // The server has already invalidated this session.
+            } catch {
+                var tokens = logoutQueue.load()
+                if !tokens.contains(token) { tokens.append(token) }
+                _ = logoutQueue.save(tokens)
+            }
+        }
         clear()
     }
 
@@ -512,29 +695,36 @@ final class AccountManager {
     private func reconcilePending() async {
         guard let session, !ledger.pending.isEmpty else { return }
         do {
-            let remote = try await api.reconcile(token: session.token, events: ledger.pending)
-            apply(remote)
-            ledger.clearPending()
+            let response = try await api.reconcile(token: session.token, events: ledger.pending)
+            apply(response.account, acknowledgedCaptureIDs: response.acknowledgedCaptureIDs)
         } catch { }
     }
 
-    private func apply(_ remote: AccountSnapshot) {
+    private func apply(_ remote: AccountSnapshot, acknowledgedCaptureIDs: Set<String> = []) {
         guard let session else { return }
-        let updated = AccountSession(token: session.token, expiresAt: session.expiresAt, account: remote)
+        ledger.reconcile(serverDay: remote.serverDay, serverUsed: remote.todayUsed,
+                         acknowledgedCaptureIDs: acknowledgedCaptureIDs)
+        let used = remote.isMember ? remote.todayUsed : max(remote.todayUsed, ledger.used)
+        let serverDay = max(remote.serverDay, ledger.serverDay)
+        let limit = remote.todayLimit
+        let remaining = remote.isMember ? remote.todayRemaining : max(0, (limit ?? LocalUsageLedger.dailyLimit) - used)
+        let merged = AccountSnapshot(accountID: remote.accountID, email: remote.email, plan: remote.plan,
+                                     memberUntil: remote.memberUntil, membershipVerifiedAt: remote.membershipVerifiedAt,
+                                     todayUsed: used, todayLimit: limit, todayRemaining: remaining, serverDay: serverDay)
+        let updated = AccountSession(token: session.token, expiresAt: session.expiresAt, account: merged)
         self.session = updated
         store.save(updated)
-        Membership.updateMirror(remote, defaults: defaults)
-        ledger.reconcile(serverDay: remote.serverDay, serverUsed: remote.todayUsed)
+        Membership.updateMirror(merged, defaults: defaults)
         notify()
     }
 
     private func syncLocalUsage() {
-        guard let session, !session.account.isMember else {
+        guard let session, !Membership.isActiveMember(session.account) else {
             notify()
             return
         }
         let limit = session.account.todayLimit ?? LocalUsageLedger.dailyLimit
-        let used = min(LocalUsageLedger.dailyLimit, max(0, ledger.used))
+        let used = max(0, ledger.used)
         let updatedAccount = AccountSnapshot(accountID: session.account.accountID, email: session.account.email,
                                              plan: session.account.plan, memberUntil: session.account.memberUntil,
                                              membershipVerifiedAt: session.account.membershipVerifiedAt,
@@ -545,6 +735,22 @@ final class AccountManager {
         store.save(updated)
         Membership.updateMirror(updatedAccount, defaults: defaults)
         notify()
+    }
+
+    private func flushPendingLogouts() async {
+        let pending = logoutQueue.load()
+        guard !pending.isEmpty else { return }
+        var remaining: [String] = []
+        for token in pending {
+            do {
+                try await api.logout(token: token)
+            } catch AccountAPIError.unauthorized {
+                continue
+            } catch {
+                remaining.append(token)
+            }
+        }
+        _ = logoutQueue.save(remaining)
     }
 
     private func clear() {

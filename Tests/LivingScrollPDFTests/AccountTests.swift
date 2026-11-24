@@ -19,6 +19,22 @@ final class AccountTests: XCTestCase {
         XCTAssertNil(store.load())
     }
 
+    func testAccountSnapshotAndOfflineEventUseStableWireFormats() throws {
+        let snapshot = account(plan: "member", until: Date(timeIntervalSince1970: 2_000_000),
+                               verified: Date(timeIntervalSince1970: 1_000_000))
+        let snapshotData = try JSONEncoder().encode(snapshot)
+        let snapshotObject = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshotData) as? [String: Any])
+        XCTAssertTrue(snapshotObject["member_until"] is String)
+        XCTAssertTrue(snapshotObject["membership_verified_at"] is Double)
+        XCTAssertEqual(try JSONDecoder().decode(AccountSnapshot.self, from: snapshotData), snapshot)
+
+        let event = OfflineCaptureEvent(captureID: "wire-capture", at: Date(timeIntervalSince1970: 1_700_000_000))
+        let eventData = try JSONEncoder().encode(event)
+        let eventObject = try XCTUnwrap(JSONSerialization.jsonObject(with: eventData) as? [String: Any])
+        XCTAssertTrue(eventObject["at"] is String)
+        XCTAssertEqual(try JSONDecoder().decode(OfflineCaptureEvent.self, from: eventData), event)
+    }
+
     func testMembershipRequiresVerifiedServerStateAndHasSevenDayOfflineGrace() {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
@@ -26,12 +42,16 @@ final class AccountTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_000_000)
         XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: [:], now: now))
         let verified = now.addingTimeInterval(-Membership.offlineGrace + 1)
-        Membership.updateMirror(account(plan: "member", until: now.addingTimeInterval(-10), verified: verified), defaults: defaults)
-        XCTAssertTrue(Membership.allows(.cropSection, defaults: defaults, environment: [:], now: now))
+        let graceAccount = account(plan: "member", until: now.addingTimeInterval(-10), verified: verified)
+        Membership.updateMirror(graceAccount, defaults: defaults)
+        XCTAssertTrue(Membership.allows(.cropSection, defaults: defaults, account: graceAccount, environment: [:], now: now))
         let boundary = verified.addingTimeInterval(Membership.offlineGrace)
-        XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: [:], now: boundary))
-        XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: [:], now: boundary.addingTimeInterval(1)))
+        XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, account: graceAccount, environment: [:], now: boundary))
+        XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, account: graceAccount, environment: [:], now: boundary.addingTimeInterval(1)))
         XCTAssertFalse(Membership.allowsSnapshot(account(plan: "member"), now: now))
+        defaults.set("member", forKey: Membership.planKey)
+        defaults.set(now.addingTimeInterval(30 * 24 * 60 * 60).timeIntervalSince1970, forKey: Membership.memberUntilKey)
+        XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: [:], now: now))
     }
 
     func testDebugMembershipOverrideIsExplicit() {
@@ -57,7 +77,8 @@ final class AccountTests: XCTestCase {
         ledger.recordSuccess(captureID: "capture-1", now: now)
         XCTAssertEqual(ledger.used, 1)
         XCTAssertEqual(ledger.pending.count, 1)
-        ledger.reconcile(serverDay: LocalUsageLedger.serverDay(for: now), serverUsed: 1)
+        ledger.reconcile(serverDay: LocalUsageLedger.serverDay(for: now), serverUsed: 1,
+                         acknowledgedCaptureIDs: ["capture-1"])
         XCTAssertEqual(ledger.used, 1)
         XCTAssertTrue(ledger.pending.isEmpty)
     }
@@ -77,10 +98,10 @@ final class AccountTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let first = LocalUsageLedger(defaults: defaults, namespace: "test.first")
-        let second = LocalUsageLedger(defaults: defaults, namespace: "test.second")
         let beforeMidnight = ISO8601DateFormatter().date(from: "2026-11-24T15:59:59Z")!
         let afterMidnight = ISO8601DateFormatter().date(from: "2026-11-24T16:00:00Z")!
+        let first = LocalUsageLedger(defaults: defaults, namespace: "test.first", now: beforeMidnight)
+        let second = LocalUsageLedger(defaults: defaults, namespace: "test.second", now: beforeMidnight)
         first.recordSuccess(captureID: "capture-1", now: beforeMidnight)
         XCTAssertEqual(first.used, 1)
         XCTAssertEqual(second.used, 0)
@@ -88,6 +109,27 @@ final class AccountTests: XCTestCase {
         XCTAssertEqual(first.canStartCapture(isMember: false, now: afterMidnight), true)
         XCTAssertEqual(first.used, 0)
         XCTAssertEqual(first.pending.map(\.captureID), ["capture-1"])
+    }
+
+    func testLocalLedgerKeepsTheMaximumSeenDayWhenTheClockMovesBack() {
+        let store = MemoryUsageLedgerStore()
+        let afterMidnight = ISO8601DateFormatter().date(from: "2026-11-24T16:00:00Z")!
+        let beforeMidnight = ISO8601DateFormatter().date(from: "2026-11-24T15:59:59Z")!
+        let ledger = LocalUsageLedger(namespace: "test.clock", store: store, now: afterMidnight)
+        for index in 0..<5 { ledger.recordSuccess(captureID: "clock-\(index)", now: afterMidnight) }
+        XCTAssertFalse(ledger.canStartCapture(isMember: false, now: beforeMidnight))
+        XCTAssertEqual(ledger.serverDay, "2026-11-25")
+        XCTAssertEqual(ledger.used, 5)
+    }
+
+    func testLocalUsageStateDoesNotUseUserDefaultsForPlaintextCounters() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.keychain", store: MemoryUsageLedgerStore(), now: Date(timeIntervalSince1970: 1_000_000))
+        ledger.recordSuccess(captureID: "private-counter", now: Date(timeIntervalSince1970: 1_000_000))
+        XCTAssertNil(defaults.object(forKey: "test.keychain.used"))
+        XCTAssertNil(defaults.object(forKey: "test.keychain.pending"))
     }
 
     func testLocalLedgerDoesNotCarryPendingCapturesToAnotherAccount() {
@@ -149,6 +191,29 @@ final class AccountTests: XCTestCase {
     }
 
     @MainActor
+    func testCapturePermissionChecksTheServerBeforeTrustingLocalQuota() async throws {
+        let store = MemorySessionStore()
+        let ledger = LocalUsageLedger(namespace: "test.preflight", store: MemoryUsageLedgerStore(), now: Date(timeIntervalSince1970: 1_000_000))
+        let session = AccountSession(token: "token", expiresAt: Date().addingTimeInterval(3600), account: account(used: 0, remaining: 5))
+        var paths: [String] = []
+        let api = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { request in
+            paths.append(request.url?.path ?? "")
+            let payload = """
+            {"account_id":"acct-test","email":"person@example.com","plan":"free","member_until":null,"membership_verified_at":null,"today_used":5,"today_limit":5,"today_remaining":0,"server_day":"2026-11-25"}
+            """.data(using: .utf8)!
+            return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let manager = AccountManager(store: store, api: api, ledger: ledger)
+        await manager.login(session)
+        if case .dailyLimit = await manager.canStartCapture() {
+            // expected
+        } else {
+            XCTFail("server usage must win over the stale local quota")
+        }
+        XCTAssertTrue(paths.contains("/me"))
+    }
+
+    @MainActor
     func testOfflineCaptureQueuesAndRefreshReportsItBeforeApplyingServerUsage() async throws {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
@@ -168,7 +233,7 @@ final class AccountTests: XCTestCase {
                 """.data(using: .utf8)!
             } else {
                 payload = """
-                {"me":{"account_id":"acct-test","email":"person@example.com","plan":"free","member_until":null,"membership_verified_at":null,"today_used":0,"today_limit":5,"today_remaining":5,"server_day":"2026-11-25"}}
+                {"me":{"account_id":"acct-test","email":"person@example.com","plan":"free","member_until":null,"membership_verified_at":null,"today_used":0,"today_limit":5,"today_remaining":5,"server_day":"2026-11-25"},"acknowledged_capture_ids":["offline-capture"]}
                 """.data(using: .utf8)!
             }
             return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
@@ -182,6 +247,60 @@ final class AccountTests: XCTestCase {
         try await manager.refresh()
         XCTAssertTrue(paths.contains("/usage/reconcile"))
         XCTAssertTrue(ledger.pending.isEmpty)
-        XCTAssertEqual(ledger.used, 0)
+        XCTAssertEqual(ledger.used, 1)
+    }
+
+    @MainActor
+    func testConsumeAcknowledgesOnlyItsCaptureAndLeavesOtherPendingEvents() async throws {
+        let store = MemorySessionStore()
+        let queue = MemoryPendingLogoutStore()
+        let ledgerStore = MemoryUsageLedgerStore()
+        let ledger = LocalUsageLedger(namespace: "test.consume-ack", store: ledgerStore, now: Date(timeIntervalSince1970: 1_000_000))
+        let session = AccountSession(token: "token", expiresAt: Date().addingTimeInterval(3600), account: account())
+        var paths: [String] = []
+        let api = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { request in
+            paths.append(request.url?.path ?? "")
+            if request.url?.path == "/usage/reconcile" { throw URLError(.notConnectedToInternet) }
+            let payload = """
+            {"me":{"account_id":"acct-test","email":"person@example.com","plan":"free","member_until":null,"membership_verified_at":null,"today_used":1,"today_limit":5,"today_remaining":4,"server_day":"2026-11-25"},"acknowledged_capture_ids":["one"]}
+            """.data(using: .utf8)!
+            return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: UserDefaults(suiteName: UUID().uuidString)!, logoutQueue: queue)
+        await manager.login(session)
+        ledger.recordSuccess(captureID: "one", now: Date(timeIntervalSince1970: 1_000_000))
+        ledger.recordSuccess(captureID: "two", now: Date(timeIntervalSince1970: 1_000_000))
+        await manager.recordSuccessfulCapture("one")
+        XCTAssertTrue(paths.contains("/usage/reconcile"))
+        XCTAssertEqual(ledger.pending.map(\.captureID), ["two"])
+    }
+
+    @MainActor
+    func testLogoutQueuesAFailedNetworkRevocationAndFlushesItOnNextLogin() async throws {
+        let store = MemorySessionStore()
+        let queue = MemoryPendingLogoutStore()
+        let ledger = LocalUsageLedger(namespace: "test.logout", store: MemoryUsageLedgerStore(), now: Date(timeIntervalSince1970: 1_000_000))
+        let session = AccountSession(token: "logout-token", expiresAt: Date().addingTimeInterval(3600), account: account())
+        let failingAPI = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { _ in throw URLError(.notConnectedToInternet) }
+        let manager = AccountManager(store: store, api: failingAPI, ledger: ledger, logoutQueue: queue)
+        await manager.login(session)
+        await manager.logout()
+        XCTAssertNil(manager.session)
+        XCTAssertEqual(queue.tokens, ["logout-token"])
+
+        let successAPI = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { request in
+            if request.url?.path == "/auth/logout" {
+                return (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let payload = """
+            {"me":{"account_id":"acct-test","email":"person@example.com","plan":"free","member_until":null,"membership_verified_at":null,"today_used":0,"today_limit":5,"today_remaining":5,"server_day":"2026-11-25"}}
+            """.data(using: .utf8)!
+            return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let second = AccountManager(store: MemorySessionStore(), api: successAPI,
+                                    ledger: LocalUsageLedger(namespace: "test.logout-second", store: MemoryUsageLedgerStore()),
+                                    logoutQueue: queue)
+        await second.login(session)
+        XCTAssertTrue(queue.tokens.isEmpty)
     }
 }

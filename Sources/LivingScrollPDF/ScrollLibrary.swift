@@ -667,9 +667,10 @@ final class ScrollLibrary {
 
     /// Crop the saved layers the editor is showing. A rename or category move is
     /// compatible, but a different set of masks in another window needs a fresh preview.
-    func cropSection(of source: EditDocument, original: CGImage, rows: Range<Int>) throws -> EditDocument {
+    func cropSection(of source: EditDocument, original: CGImage, rows: Range<Int>,
+                     account: AccountSnapshot? = nil) throws -> EditDocument {
         try withProjectLock {
-            guard Membership.allows(.cropSection) else { throw Membership.Required() }
+            guard Membership.allows(.cropSection, account: account) else { throw Membership.Required() }
             guard rows.lowerBound >= 0, rows.upperBound <= original.height,
                   rows.count >= CropSource.minimumHeight else { throw LibraryError.invalidSection }
             let index = try indexLocked()
