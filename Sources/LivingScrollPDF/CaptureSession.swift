@@ -14,6 +14,7 @@ final class CaptureSession {
     private let stitcher = Stitcher()
     private let work = DispatchQueue(label: "livingscrollpdf.stitch", qos: .userInitiated)
     private let startedAt = Date()
+    private let captureID = UUID()
     private let onEnd: (CaptureSession) -> Void
     private var ended = false
 
@@ -496,17 +497,10 @@ final class CaptureSession {
 
     // MARK: - Auto scroll
 
-    /// Off in the free build until licensing ships.
-    private static let autoModeAvailable = false
-
     private func toggleAuto() {
         guard requestedSection == nil else { return }
         if autoScroll {
             stopAuto()
-            return
-        }
-        guard Self.autoModeAvailable else {
-            showUrgent(L("自动滚动随付费版开放，手动滚动一直免费 · scroll.mymomentsmaker.com", "Auto-scroll comes with the paid version; manual scrolling stays free · scroll.mymomentsmaker.com"))
             return
         }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -646,6 +640,7 @@ final class CaptureSession {
                     alert(L("保存失败", "Couldn't save"), error.localizedDescription)
                 }
             } else {
+                await AccountManager.shared.recordSuccessfulCapture(captureID.uuidString)
                 let draft = await Task.detached(priority: .userInitiated) {
                     AppDelegate.saveCapture(image, record: record)
                 }.value

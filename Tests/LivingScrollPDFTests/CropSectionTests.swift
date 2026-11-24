@@ -3,6 +3,11 @@ import XCTest
 @testable import LivingScrollPDF
 
 final class CropSectionTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        setTestMembership(true)
+    }
+
     private func fixture() throws -> (CGImage, EditDocument) {
         let width = 160, height = 128
         let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -152,14 +157,20 @@ final class CropSectionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
-    func testDevelopmentMembershipSwitchHasOneEnvironmentOverride() throws {
+    func testMembershipRequiresServerStateAndHonorsDebugOverride() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        XCTAssertTrue(Membership.allows(.cropSection, defaults: defaults, environment: [:]))
-        defaults.set(false, forKey: "membershipActive")
         XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: [:]))
+        setTestMembership(true, defaults: defaults)
+        XCTAssertTrue(Membership.allows(.cropSection, defaults: defaults, environment: [:]))
+        setTestMembership(false, defaults: defaults)
+        XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: [:]))
+#if DEBUG
         XCTAssertTrue(Membership.allows(.cropSection, defaults: defaults, environment: ["LSP_MEMBERSHIP_ACTIVE": "1"]))
+#else
+        XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: ["LSP_MEMBERSHIP_ACTIVE": "1"]))
+#endif
         defaults.set(true, forKey: "membershipActive")
         XCTAssertFalse(Membership.allows(.cropSection, defaults: defaults, environment: ["LSP_MEMBERSHIP_ACTIVE": "0"]))
     }

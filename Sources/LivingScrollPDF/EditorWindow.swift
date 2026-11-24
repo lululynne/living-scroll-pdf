@@ -408,12 +408,10 @@ final class EditorWindow: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     private func showMembership(in window: NSWindow) {
         let alert = NSAlert()
         alert.messageText = Membership.Required().localizedDescription
-        alert.addButton(withTitle: L("了解会员", "Learn About Membership"))
+        alert.addButton(withTitle: L("升级会员", "Upgrade Membership"))
         alert.addButton(withTitle: L("好", "OK"))
         alert.beginSheetModal(for: window) { result in
-            if result == .alertFirstButtonReturn, let url = URL(string: "https://scroll.mymomentsmaker.com/") {
-                NSWorkspace.shared.open(url)
-            }
+            if result == .alertFirstButtonReturn { NotificationCenter.default.post(name: .accountUpgradeRequested, object: nil) }
         }
     }
 

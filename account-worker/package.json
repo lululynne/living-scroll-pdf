@@ -1,0 +1,17 @@
+{
+  "name": "living-scroll-account-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --config vitest.node.config.ts",
+    "test:workers": "vitest run --config vitest.config.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.12.11",
+    "@cloudflare/workers-types": "latest",
+    "typescript": "^5.9.3",
+    "vitest": "3.2.4",
+    "wrangler": "^4.45.3"
+  }
+}

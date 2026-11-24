@@ -1,0 +1,25 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "living-scroll-account-do-not-deploy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "vars": {
+    "WEB_ORIGIN": "https://scroll.mymomentsmaker.com",
+    "EMAIL_FROM": "no-reply@example.invalid",
+    "AUTH_REQUEST_LIMIT": "5",
+    "AUTH_REQUEST_WINDOW_SECONDS": "900"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "living-scroll-account",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

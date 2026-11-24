@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var editors: [EditorWindow] = []
     private var opening: Set<UUID> = []
     private var quitAfterCapture = false
+    private var accountWindow: AccountWindow?
     private lazy var library = LibraryWindow(onDelete: { [weak self] id in
         self?.opening.remove(id)
         self?.editors.first { $0.documentID == id }?.close()
@@ -19,6 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        AccountManager.shared.load()
+        NotificationCenter.default.addObserver(self, selector: #selector(accountStateChanged), name: .accountStateDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(accountUpgradeRequested), name: .accountUpgradeRequested, object: nil)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = AppDelegate.menuBarIcon()
         installEditingMenu()
@@ -28,6 +32,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let owner = ProcessInfo.processInfo.environment["JZ_TEST_OWNER"] {
             runEndToEndTest(owner: owner)
             return
+        }
+
+        if AccountManager.shared.session == nil {
+            DispatchQueue.main.async { [weak self] in self?.showLogin() }
+        } else {
+            Task { try? await AccountManager.shared.refresh() }
         }
 
         Task {
@@ -85,6 +95,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let library = NSMenuItem(title: EditorCopy.library, action: #selector(showLibrary), keyEquivalent: "")
             library.target = self
             menu.addItem(library)
+            let account = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            account.tag = 7101
+            account.isEnabled = false
+            menu.addItem(account)
+            let upgrade = NSMenuItem(title: L("升级会员…", "Upgrade Membership…"), action: #selector(upgradeMembership), keyEquivalent: "")
+            upgrade.tag = 7102
+            upgrade.target = self
+            menu.addItem(upgrade)
+            let manage = NSMenuItem(title: L("管理订阅…", "Manage Subscription…"), action: #selector(manageSubscription), keyEquivalent: "")
+            manage.tag = 7103
+            manage.target = self
+            menu.addItem(manage)
+            let logout = NSMenuItem(title: L("退出登录", "Sign Out"), action: #selector(logoutAccount), keyEquivalent: "")
+            logout.tag = 7104
+            logout.target = self
+            menu.addItem(logout)
+            let deleteAccount = NSMenuItem(title: L("删除账户…", "Delete Account…"), action: #selector(deleteAccount), keyEquivalent: "")
+            deleteAccount.tag = 7105
+            deleteAccount.target = self
+            menu.addItem(deleteAccount)
+            menu.addItem(.separator())
             let choose = menu.addItem(withTitle: EditorCopy.exportLocation, action: #selector(chooseExportLocation), keyEquivalent: "")
             choose.target = self
             let folder = NSMenuItem(title: "", action: #selector(openFolder), keyEquivalent: "")
@@ -147,13 +178,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let item = menu.items.first(where: { $0.action == #selector(openFolder) }) else { return }
-        let path = ExportUI.path(ScrollLibrary.shared.outputFolder)
-        item.title = L("打开输出文件夹（\(path)）", "Open Output Folder (\(path))")
-        item.toolTip = path
-        let name = ExportDestination.savedDesktopName() ?? L("卷轴PDF", "Living Scroll PDF")
-        menu.items.first { $0.action == #selector(restoreExportLocation) }?.title =
-            L("恢复默认（桌面『\(name)』）", "Restore Default (“\(name)” on Desktop)")
+        if let item = menu.items.first(where: { $0.action == #selector(openFolder) }) {
+            let path = ExportUI.path(ScrollLibrary.shared.outputFolder)
+            item.title = L("打开输出文件夹（\(path)）", "Open Output Folder (\(path))")
+            item.toolTip = path
+            let name = ExportDestination.savedDesktopName() ?? L("卷轴PDF", "Living Scroll PDF")
+            menu.items.first { $0.action == #selector(restoreExportLocation) }?.title =
+                L("恢复默认（桌面『\(name)』）", "Restore Default (“\(name)” on Desktop)")
+        }
+        let accountItem = menu.items.first { $0.tag == 7101 }
+        let upgrade = menu.items.first { $0.tag == 7102 }
+        let manage = menu.items.first { $0.tag == 7103 }
+        let logout = menu.items.first { $0.tag == 7104 }
+        let deleteAccount = menu.items.first { $0.tag == 7105 }
+        if let account = AccountManager.shared.account {
+            let activeMember = Membership.allowsSnapshot(account)
+            let plan = activeMember ? L("会员 · 无限次", "Member · Unlimited") : L("免费 · 今天还剩 \(account.todayRemaining ?? max(0, LocalUsageLedger.dailyLimit - account.todayUsed)) 次", "Free · \(account.todayRemaining ?? max(0, LocalUsageLedger.dailyLimit - account.todayUsed)) left today")
+            accountItem?.title = "\(account.email) · \(plan)"
+            upgrade?.isHidden = activeMember
+            manage?.isHidden = !activeMember
+            logout?.isHidden = false
+            deleteAccount?.isHidden = false
+        } else {
+            accountItem?.title = L("未登录", "Not signed in")
+            upgrade?.isHidden = true
+            manage?.isHidden = true
+            logout?.isHidden = true
+            deleteAccount?.isHidden = true
+        }
     }
 
     @objc private func chooseLanguage(_ sender: NSMenuItem) {
@@ -195,6 +247,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showLibrary() { library.present() }
+
+    @objc private func accountStateChanged() {
+        statusItem?.menu.map { menuNeedsUpdate($0) }
+        if AccountManager.shared.session == nil { showLogin() }
+    }
+
+    @objc private func accountUpgradeRequested() { upgradeMembership() }
+
+    private func showLogin() {
+        guard AccountManager.shared.session == nil else { return }
+        if accountWindow == nil {
+            let window = AccountWindow()
+            window.onAuthenticated = { [weak self] in
+                self?.accountWindow = nil
+                self?.buildMenu()
+            }
+            accountWindow = window
+        }
+        accountWindow?.present()
+    }
+
+    @objc private func upgradeMembership() {
+        guard AccountManager.shared.session != nil else { showLogin(); return }
+        Task { @MainActor in
+            do {
+                let checkout = try await AccountManager.shared.checkout()
+                NSWorkspace.shared.open(checkout.checkoutURL)
+            } catch { showAccountError(error) }
+        }
+    }
+
+    @objc private func manageSubscription() {
+        Task { @MainActor in
+            do { NSWorkspace.shared.open(try await AccountManager.shared.portal()) }
+            catch { showAccountError(error) }
+        }
+    }
+
+    @objc private func logoutAccount() {
+        Task { @MainActor in
+            await AccountManager.shared.logout()
+            showLogin()
+        }
+    }
+
+    @objc private func deleteAccount() {
+        let alert = NSAlert()
+        alert.messageText = L("删除账户？", "Delete account?")
+        alert.informativeText = L("账户、登录会话和次数记录会被删除。正在使用的订阅会先取消到本周期结束。", "Your account, sessions, and usage records will be deleted. An active subscription will be canceled at the end of its current period first.")
+        alert.addButton(withTitle: L("删除", "Delete"))
+        alert.addButton(withTitle: EditorCopy.cancel)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { @MainActor in
+            do {
+                try await AccountManager.shared.deleteAccount()
+                showLogin()
+            } catch { showAccountError(error) }
+        }
+    }
+
+    private func showAccountError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = EditorCopy.failed
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: L("好", "OK"))
+        alert.runModal()
+    }
 
     /// Runs on the capture handoff queue before the editor can be closed.
     nonisolated static func saveCapture(_ image: CGImage, record: CaptureRecord, library: ScrollLibrary = .shared)
@@ -260,6 +379,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             session.hotkey()
             return
         }
+        Task { @MainActor in
+            switch await AccountManager.shared.canStartCapture() {
+            case .allowed:
+                beginCapture()
+            case .needsLogin:
+                showLogin()
+            case .dailyLimit:
+                showDailyLimit()
+            }
+        }
+    }
+
+    private func showDailyLimit() {
+        let alert = NSAlert()
+        alert.messageText = L("今天的 5 次用完了", "Today's 5 captures are used")
+        alert.informativeText = L("明天 0 点恢复，或升级会员无限次", "They reset at midnight, or upgrade for unlimited captures.")
+        alert.addButton(withTitle: L("升级会员", "Upgrade Membership"))
+        alert.addButton(withTitle: L("好", "OK"))
+        if alert.runModal() == .alertFirstButtonReturn { upgradeMembership() }
+    }
+
+    private func beginCapture() {
         guard picker == nil else { return }
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()

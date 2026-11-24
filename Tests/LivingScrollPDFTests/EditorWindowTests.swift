@@ -25,10 +25,16 @@ final class EditorWindowTests: XCTestCase {
 
     @MainActor func testMemberGateKeepsCropVisibleAndExistingEditsAvailable() async throws {
         _ = NSApplication.shared
-        let defaults = UserDefaults.standard, key = "membershipActive"
-        let previous = defaults.object(forKey: key)
-        defaults.set(false, forKey: key)
-        defer { defaults.set(previous, forKey: key) }
+        let defaults = UserDefaults.standard
+        let previousPlan = defaults.object(forKey: Membership.planKey)
+        let previousUntil = defaults.object(forKey: Membership.memberUntilKey)
+        let previousVerified = defaults.object(forKey: Membership.verifiedAtKey)
+        setTestMembership(false, defaults: defaults)
+        defer {
+            defaults.set(previousPlan, forKey: Membership.planKey)
+            defaults.set(previousUntil, forKey: Membership.memberUntilKey)
+            defaults.set(previousVerified, forKey: Membership.verifiedAtKey)
+        }
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
         let library = ScrollLibrary(outputFolder: base.appendingPathComponent("Exports"), root: base.appendingPathComponent("Library"))
@@ -52,7 +58,7 @@ final class EditorWindowTests: XCTestCase {
         let sheet = try XCTUnwrap(NSApp.windows.first { $0.sheetParent === window })
         let prompt = descendants(try XCTUnwrap(sheet.contentView))
         XCTAssertTrue(prompt.contains { ($0 as? NSTextField)?.stringValue == L("截一段是会员功能", "Crop Section is a member feature") })
-        for title in [L("了解会员", "Learn About Membership"), L("好", "OK")] {
+        for title in [L("升级会员", "Upgrade Membership"), L("好", "OK")] {
             XCTAssertTrue(prompt.contains { ($0 as? NSButton)?.title == title })
         }
         window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
@@ -64,10 +70,16 @@ final class EditorWindowTests: XCTestCase {
 
     @MainActor func testCropFromLongEditorSavesPendingEditsAndExpiredMemberCanEditAndExportChild() async throws {
         _ = NSApplication.shared
-        let defaults = UserDefaults.standard, memberKey = "membershipActive"
-        let previous = defaults.object(forKey: memberKey)
-        defaults.set(true, forKey: memberKey)
-        defer { defaults.set(previous, forKey: memberKey) }
+        let defaults = UserDefaults.standard
+        let previousPlan = defaults.object(forKey: Membership.planKey)
+        let previousUntil = defaults.object(forKey: Membership.memberUntilKey)
+        let previousVerified = defaults.object(forKey: Membership.verifiedAtKey)
+        setTestMembership(true, defaults: defaults)
+        defer {
+            defaults.set(previousPlan, forKey: Membership.planKey)
+            defaults.set(previousUntil, forKey: Membership.memberUntilKey)
+            defaults.set(previousVerified, forKey: Membership.verifiedAtKey)
+        }
         let fm = FileManager.default, base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at: base) }
         let export = base.appendingPathComponent("Chosen")
@@ -154,7 +166,7 @@ final class EditorWindowTests: XCTestCase {
         XCTAssertEqual(try library.load(parent.id).document.name, "Notes")
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: export.path), [])
 
-        defaults.set(false, forKey: memberKey)
+        setTestMembership(false, defaults: defaults)
         let next = EditorWindow(document: child.document, original: child.original, categoryID: child.categoryID, saved: true, library: library)
         let nextWindow = try XCTUnwrap(next.window)
         defer {
