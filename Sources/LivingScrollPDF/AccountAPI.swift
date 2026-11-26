@@ -580,16 +580,19 @@ final class AccountManager {
     private let ledger: LocalUsageLedger
     private let defaults: UserDefaults
     private let logoutQueue: PendingLogoutStore
+    private let clock: () -> Date
     private(set) var session: AccountSession?
 
     init(store: AccountSessionStore = KeychainSessionStore(), api: AccountAPI = AccountAPI(),
          ledger: LocalUsageLedger = LocalUsageLedger(), defaults: UserDefaults = .standard,
-         logoutQueue: PendingLogoutStore = KeychainPendingLogoutStore()) {
+         logoutQueue: PendingLogoutStore = KeychainPendingLogoutStore(),
+         clock: @escaping () -> Date = Date.init) {
         self.store = store
         self.api = api
         self.ledger = ledger
         self.defaults = defaults
         self.logoutQueue = logoutQueue
+        self.clock = clock
     }
 
     var account: AccountSnapshot? { session?.account }
@@ -618,10 +621,12 @@ final class AccountManager {
         do {
             try await refresh()
             guard let refreshed = self.session else { return .needsLogin }
-            return Membership.isActiveMember(refreshed.account) || ledger.canStartCapture(isMember: false) ? .allowed : .dailyLimit
+            let now = clock()
+            return Membership.isActiveMember(refreshed.account, now: now) || ledger.canStartCapture(isMember: false, now: now) ? .allowed : .dailyLimit
         } catch {
             if self.session == nil { return .needsLogin }
-            return Membership.allowsSnapshot(self.session?.account) || ledger.canStartCapture(isMember: false) ? .allowed : .dailyLimit
+            let now = clock()
+            return Membership.allowsSnapshot(self.session?.account, now: now) || ledger.canStartCapture(isMember: false, now: now) ? .allowed : .dailyLimit
         }
     }
 
@@ -641,7 +646,10 @@ final class AccountManager {
 
     func recordSuccessfulCapture(_ captureID: String) async {
         guard let session else { return }
-        if !Membership.isActiveMember(session.account) { ledger.recordSuccess(captureID: captureID) }
+        let now = clock()
+        if !Membership.isActiveMember(session.account, now: now) {
+            ledger.recordSuccess(captureID: captureID, now: now)
+        }
         do {
             let response = try await api.consume(token: session.token, captureID: captureID)
             apply(response.account, acknowledgedCaptureIDs: response.acknowledgedCaptureIDs)

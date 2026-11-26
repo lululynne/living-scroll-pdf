@@ -2,12 +2,20 @@ import Foundation
 import XCTest
 @testable import LivingScrollPDF
 
+private func accountTestDate(_ value: String) -> Date {
+    let formatter = ISO8601DateFormatter()
+    return formatter.date(from: value)!
+}
+
 final class AccountTests: XCTestCase {
+    private let testNow = accountTestDate("2026-11-25T04:30:00+08:00")
+
     private func account(plan: String = "free", until: Date? = nil, verified: Date? = nil,
                          used: Int = 0, remaining: Int? = 5) -> AccountSnapshot {
         AccountSnapshot(accountID: "acct-test", email: "person@example.com", plan: plan,
                         memberUntil: until, membershipVerifiedAt: verified, todayUsed: used,
-                        todayLimit: plan == "member" ? nil : 5, todayRemaining: remaining, serverDay: "2026-11-25")
+                        todayLimit: plan == "member" ? nil : 5, todayRemaining: remaining,
+                        serverDay: LocalUsageLedger.serverDay(for: testNow))
     }
 
     func testSessionStoreKeepsTokenInInjectedStore() throws {
@@ -70,8 +78,8 @@ final class AccountTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.usage")
-        let now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.usage", store: MemoryUsageLedgerStore())
+        let now = testNow
         XCTAssertTrue(ledger.canStartCapture(isMember: false, now: now))
         XCTAssertEqual(ledger.used, 0)
         ledger.recordSuccess(captureID: "capture-1", now: now)
@@ -87,8 +95,8 @@ final class AccountTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.limit")
-        let now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.limit", store: MemoryUsageLedgerStore())
+        let now = testNow
         for index in 0..<5 { ledger.recordSuccess(captureID: "capture-\(index)", now: now) }
         XCTAssertFalse(ledger.canStartCapture(isMember: false, now: now))
         XCTAssertTrue(ledger.canStartCapture(isMember: true, now: now))
@@ -100,8 +108,8 @@ final class AccountTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let beforeMidnight = ISO8601DateFormatter().date(from: "2026-11-24T15:59:59Z")!
         let afterMidnight = ISO8601DateFormatter().date(from: "2026-11-24T16:00:00Z")!
-        let first = LocalUsageLedger(defaults: defaults, namespace: "test.first", now: beforeMidnight)
-        let second = LocalUsageLedger(defaults: defaults, namespace: "test.second", now: beforeMidnight)
+        let first = LocalUsageLedger(defaults: defaults, namespace: "test.first", store: MemoryUsageLedgerStore(), now: beforeMidnight)
+        let second = LocalUsageLedger(defaults: defaults, namespace: "test.second", store: MemoryUsageLedgerStore(), now: beforeMidnight)
         first.recordSuccess(captureID: "capture-1", now: beforeMidnight)
         XCTAssertEqual(first.used, 1)
         XCTAssertEqual(second.used, 0)
@@ -126,8 +134,8 @@ final class AccountTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.keychain", store: MemoryUsageLedgerStore(), now: Date(timeIntervalSince1970: 1_000_000))
-        ledger.recordSuccess(captureID: "private-counter", now: Date(timeIntervalSince1970: 1_000_000))
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.keychain", store: MemoryUsageLedgerStore(), now: testNow)
+        ledger.recordSuccess(captureID: "private-counter", now: testNow)
         XCTAssertNil(defaults.object(forKey: "test.keychain.used"))
         XCTAssertNil(defaults.object(forKey: "test.keychain.pending"))
     }
@@ -136,14 +144,24 @@ final class AccountTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.owner")
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.owner", store: MemoryUsageLedgerStore(), now: testNow)
         ledger.bind(accountID: "acct-a", serverDay: "2026-11-25", serverUsed: 0)
-        ledger.recordSuccess(captureID: "private-a", now: Date(timeIntervalSince1970: 1_000_000))
+        ledger.recordSuccess(captureID: "private-a", now: testNow)
         XCTAssertEqual(ledger.pending.map(\.captureID), ["private-a"])
         ledger.bind(accountID: "acct-b", serverDay: "2026-11-25", serverUsed: 2)
         XCTAssertEqual(ledger.ownerID, "acct-b")
         XCTAssertTrue(ledger.pending.isEmpty)
         XCTAssertEqual(ledger.used, 2)
+    }
+
+    func testLocalLedgerUsesShanghaiDayAt0430() {
+        let now = accountTestDate("2026-11-27T04:30:00+08:00")
+        let ledger = LocalUsageLedger(namespace: "test.early-morning", store: MemoryUsageLedgerStore(), now: now)
+
+        XCTAssertEqual(LocalUsageLedger.serverDay(for: now), "2026-11-27")
+        XCTAssertEqual(ledger.serverDay, "2026-11-27")
+        ledger.recordSuccess(captureID: "early-morning-capture", now: now)
+        XCTAssertEqual(ledger.used, 1)
     }
 
     func testServerErrorCodesUseHumanReadableMessages() {
@@ -174,16 +192,16 @@ final class AccountTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = MemorySessionStore()
-        let session = AccountSession(token: "token", expiresAt: Date().addingTimeInterval(3600), account: account())
+        let session = AccountSession(token: "token", expiresAt: testNow.addingTimeInterval(3600), account: account())
         store.save(session)
-        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.refresh")
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.refresh", store: MemoryUsageLedgerStore(), now: testNow)
         let api = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { request in
             let payload = """
             {"account_id":"acct-test","email":"person@example.com","plan":"member","member_until":null,"membership_verified_at":null,"today_used":0,"today_limit":null,"today_remaining":null,"server_day":"2026-11-25"}
             """.data(using: .utf8)!
             return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
-        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: defaults)
+        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: defaults, clock: { self.testNow })
         manager.load()
         try await manager.refresh()
         XCTAssertFalse(Membership.allowsSnapshot(manager.account))
@@ -192,9 +210,12 @@ final class AccountTests: XCTestCase {
 
     @MainActor
     func testCapturePermissionChecksTheServerBeforeTrustingLocalQuota() async throws {
+        let suite = "AccountTests.preflight.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let store = MemorySessionStore()
-        let ledger = LocalUsageLedger(namespace: "test.preflight", store: MemoryUsageLedgerStore(), now: Date(timeIntervalSince1970: 1_000_000))
-        let session = AccountSession(token: "token", expiresAt: Date().addingTimeInterval(3600), account: account(used: 0, remaining: 5))
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.preflight", store: MemoryUsageLedgerStore(), now: testNow)
+        let session = AccountSession(token: "token", expiresAt: testNow.addingTimeInterval(3600), account: account(used: 0, remaining: 5))
         var paths: [String] = []
         let api = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { request in
             paths.append(request.url?.path ?? "")
@@ -203,7 +224,7 @@ final class AccountTests: XCTestCase {
             """.data(using: .utf8)!
             return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
-        let manager = AccountManager(store: store, api: api, ledger: ledger)
+        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: defaults, clock: { self.testNow })
         await manager.login(session)
         if case .dailyLimit = await manager.canStartCapture() {
             // expected
@@ -219,9 +240,9 @@ final class AccountTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = MemorySessionStore()
-        let session = AccountSession(token: "token", expiresAt: Date().addingTimeInterval(3600), account: account())
+        let session = AccountSession(token: "token", expiresAt: testNow.addingTimeInterval(3600), account: account())
         store.save(session)
-        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.offline")
+        let ledger = LocalUsageLedger(defaults: defaults, namespace: "test.offline", store: MemoryUsageLedgerStore(), now: testNow)
         var paths: [String] = []
         let api = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { request in
             paths.append(request.url?.path ?? "")
@@ -238,7 +259,7 @@ final class AccountTests: XCTestCase {
             }
             return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
-        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: defaults)
+        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: defaults, clock: { self.testNow })
         manager.load()
         await manager.recordSuccessfulCapture("offline-capture")
         XCTAssertEqual(ledger.used, 1)
@@ -255,8 +276,8 @@ final class AccountTests: XCTestCase {
         let store = MemorySessionStore()
         let queue = MemoryPendingLogoutStore()
         let ledgerStore = MemoryUsageLedgerStore()
-        let ledger = LocalUsageLedger(namespace: "test.consume-ack", store: ledgerStore, now: Date(timeIntervalSince1970: 1_000_000))
-        let session = AccountSession(token: "token", expiresAt: Date().addingTimeInterval(3600), account: account())
+        let ledger = LocalUsageLedger(namespace: "test.consume-ack", store: ledgerStore, now: testNow)
+        let session = AccountSession(token: "token", expiresAt: testNow.addingTimeInterval(3600), account: account())
         var paths: [String] = []
         let api = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { request in
             paths.append(request.url?.path ?? "")
@@ -266,10 +287,13 @@ final class AccountTests: XCTestCase {
             """.data(using: .utf8)!
             return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
-        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: UserDefaults(suiteName: UUID().uuidString)!, logoutQueue: queue)
+        let suite = "AccountTests.consume.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = AccountManager(store: store, api: api, ledger: ledger, defaults: defaults, logoutQueue: queue, clock: { self.testNow })
         await manager.login(session)
-        ledger.recordSuccess(captureID: "one", now: Date(timeIntervalSince1970: 1_000_000))
-        ledger.recordSuccess(captureID: "two", now: Date(timeIntervalSince1970: 1_000_000))
+        ledger.recordSuccess(captureID: "one", now: testNow)
+        ledger.recordSuccess(captureID: "two", now: testNow)
         await manager.recordSuccessfulCapture("one")
         XCTAssertTrue(paths.contains("/usage/reconcile"))
         XCTAssertEqual(ledger.pending.map(\.captureID), ["two"])
@@ -277,12 +301,15 @@ final class AccountTests: XCTestCase {
 
     @MainActor
     func testLogoutQueuesAFailedNetworkRevocationAndFlushesItOnNextLogin() async throws {
+        let suite = "AccountTests.logout.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let store = MemorySessionStore()
         let queue = MemoryPendingLogoutStore()
-        let ledger = LocalUsageLedger(namespace: "test.logout", store: MemoryUsageLedgerStore(), now: Date(timeIntervalSince1970: 1_000_000))
-        let session = AccountSession(token: "logout-token", expiresAt: Date().addingTimeInterval(3600), account: account())
+        let ledger = LocalUsageLedger(namespace: "test.logout", store: MemoryUsageLedgerStore(), now: testNow)
+        let session = AccountSession(token: "logout-token", expiresAt: testNow.addingTimeInterval(3600), account: account())
         let failingAPI = AccountAPI(baseURL: URL(string: "https://api.example.invalid")!) { _ in throw URLError(.notConnectedToInternet) }
-        let manager = AccountManager(store: store, api: failingAPI, ledger: ledger, logoutQueue: queue)
+        let manager = AccountManager(store: store, api: failingAPI, ledger: ledger, defaults: defaults, logoutQueue: queue, clock: { self.testNow })
         await manager.login(session)
         await manager.logout()
         XCTAssertNil(manager.session)
@@ -298,8 +325,9 @@ final class AccountTests: XCTestCase {
             return (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
         let second = AccountManager(store: MemorySessionStore(), api: successAPI,
-                                    ledger: LocalUsageLedger(namespace: "test.logout-second", store: MemoryUsageLedgerStore()),
-                                    logoutQueue: queue)
+                                    ledger: LocalUsageLedger(defaults: defaults, namespace: "test.logout-second", store: MemoryUsageLedgerStore(), now: testNow),
+                                    defaults: defaults,
+                                    logoutQueue: queue, clock: { self.testNow })
         await second.login(session)
         XCTAssertTrue(queue.tokens.isEmpty)
     }
