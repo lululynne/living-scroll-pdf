@@ -29,7 +29,8 @@ export class FetchPaddleClient implements PaddleClient {
     });
     const data = asRecord(response.data);
     const urls = asRecord(data.urls);
-    const url = stringValue(urls.general) || stringValue(data.url);
+    const general = asRecord(urls.general);
+    const url = stringValue(general.overview) || stringValue(urls.general) || stringValue(data.url);
     if (!url) throw new Error("paddle portal response missing url");
     return url;
   }

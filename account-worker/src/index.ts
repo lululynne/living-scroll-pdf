@@ -67,6 +67,7 @@ type SubscriptionRow = {
   id: string;
   account_id: string;
   paddle_customer_id: string | null;
+  status: string;
   current_period_ends_at: string | null;
   occurred_at: number;
   event_id: string | null;
@@ -549,7 +550,7 @@ async function applyPaddleMembership(
     return true;
   }
   const existingSubscription = await env.DB.prepare(
-    `SELECT id, account_id, paddle_customer_id, current_period_ends_at, occurred_at, event_id
+    `SELECT id, account_id, paddle_customer_id, status, current_period_ends_at, occurred_at, event_id
        FROM subscriptions WHERE id = ? AND source = 'paddle'`,
   ).bind(subscriptionId).first<SubscriptionRow>();
   const customerId = customerIdOf(data);
@@ -560,8 +561,9 @@ async function applyPaddleMembership(
       await logWebhook(env.DB, eventID, "customer_lookup_failed", JSON.stringify({ error: String(error) }), now);
     }
   }
+  const verifiedCustomAccountId = await verifiedCheckoutAccountId(env.DB, customAccountId(data), priceId ?? "");
   const account = await findAccount(env.DB, subscriptionId, existingSubscription?.account_id ?? null,
-                                    customAccountId(data), priceId ?? "", email, customerId);
+                                    verifiedCustomAccountId, email, customerId);
   if (!account) {
     await logWebhook(env.DB, eventID, "account_not_found", JSON.stringify({ eventType, email, subscriptionId }), now);
     return false;
@@ -583,8 +585,17 @@ async function applyPaddleMembership(
   const effectiveEndSeconds = endingEvent && sameSubscription ? endSeconds : Math.max(priorEndSeconds, endSeconds);
   const effectiveEndsAt = effectiveEndSeconds === endSeconds ? endsAt : new Date(effectiveEndSeconds * 1000).toISOString();
   const member = effectiveEndSeconds > now;
-  const status = stringValue(data.status) || eventType.slice("subscription.".length) || "completed";
-  const customer = account.paddle_customer_id ?? customerId;
+  const isTransactionEvent = eventType.startsWith("transaction.");
+  const status = isTransactionEvent
+    ? existingSubscription?.status ?? "active"
+    : stringValue(data.status)
+      || (eventType.startsWith("subscription.") ? eventType.slice("subscription.".length) : "")
+      || "completed";
+  const customer = customerId ?? account.paddle_customer_id;
+  const accountCustomer = customerId && (!account.paddle_customer_id || verifiedCustomAccountId === account.id)
+    ? customerId
+    : null;
+  const statusUpdate = isTransactionEvent ? "status = subscriptions.status" : "status = excluded.status";
   const accountUpdate = await env.DB.prepare(
     `UPDATE accounts
         SET plan = ?, member_until = ?, membership_verified_at = ?, membership_event_at = ?, membership_event_id = ?,
@@ -593,7 +604,7 @@ async function applyPaddleMembership(
         membership_event_at IS NULL OR membership_event_at < ?
         OR (membership_event_at = ? AND COALESCE(membership_event_id, '') < ?)
       )`,
-  ).bind(member ? "member" : "free", effectiveEndsAt, now, occurred, eventID, customer, now,
+  ).bind(member ? "member" : "free", effectiveEndsAt, now, occurred, eventID, accountCustomer, now,
     account.id, occurred, occurred, eventID).run();
   await env.DB.prepare(
     `INSERT INTO subscriptions
@@ -604,7 +615,7 @@ async function applyPaddleMembership(
        account_id = excluded.account_id,
        paddle_customer_id = excluded.paddle_customer_id,
        price_id = excluded.price_id,
-       status = excluded.status,
+       ${statusUpdate},
        current_period_ends_at = excluded.current_period_ends_at,
        occurred_at = excluded.occurred_at,
        updated_at = excluded.updated_at,
@@ -612,16 +623,29 @@ async function applyPaddleMembership(
      WHERE excluded.occurred_at > subscriptions.occurred_at
         OR (excluded.occurred_at = subscriptions.occurred_at
             AND excluded.event_id > COALESCE(subscriptions.event_id, ''))`,
-  ).bind(subscriptionId, account.id, customer, priceId, status, effectiveEndsAt, occurred, now, eventID).run();
+  ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID).run();
   return true;
+}
+
+async function verifiedCheckoutAccountId(
+  db: D1Database,
+  customAccountID: string | null,
+  priceId: string,
+): Promise<string | null> {
+  if (!customAccountID) return null;
+  const ticket = await db.prepare(
+    `SELECT account_id FROM checkout_tickets
+      WHERE account_id = ? AND price_id = ? AND used_at IS NOT NULL AND redeemed_source IS NOT NULL
+      ORDER BY used_at DESC LIMIT 1`,
+  ).bind(customAccountID, priceId).first<{ account_id: string }>();
+  return ticket ? customAccountID : null;
 }
 
 async function findAccount(
   db: D1Database,
   subscriptionId: string,
   subscriptionAccountID: string | null,
-  customAccountID: string | null,
-  priceId: string,
+  verifiedCustomAccountID: string | null,
   email: string | null,
   customerId: string | null,
 ): Promise<AccountRow | null> {
@@ -629,16 +653,9 @@ async function findAccount(
     const bySubscription = await accountById(db, subscriptionAccountID);
     if (bySubscription) return bySubscription;
   }
-  if (customAccountID) {
-    const ticket = await db.prepare(
-      `SELECT account_id FROM checkout_tickets
-        WHERE account_id = ? AND price_id = ? AND used_at IS NOT NULL AND redeemed_source IS NOT NULL
-        ORDER BY used_at DESC LIMIT 1`,
-    ).bind(customAccountID, priceId).first<{ account_id: string }>();
-    if (ticket?.account_id === customAccountID) {
-      const byTicket = await accountById(db, customAccountID);
-      if (byTicket) return byTicket;
-    }
+  if (verifiedCustomAccountID) {
+    const byTicket = await accountById(db, verifiedCustomAccountID);
+    if (byTicket) return byTicket;
   }
   if (!email) return null;
   const byEmail = await db.prepare(
