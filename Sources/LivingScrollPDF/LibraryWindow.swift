@@ -41,6 +41,9 @@ final class LibraryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
     private lazy var locationButton = NSButton(title: "", target: self, action: #selector(chooseExportLocation))
     private let openButton = NSButton()
     private let deleteButton = NSButton()
+    private let captureButton = NSButton()
+    private let menuBarHint = NSTextField(wrappingLabelWithString: "")
+    var onCapture: (() -> Void)?
     private let spinner = NSProgressIndicator()
     private var categories: [ScrollCategory] = []
     private var rows: [ScrollEntry] = []
@@ -81,6 +84,10 @@ final class LibraryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
         window?.makeKeyAndOrderFront(nil)
         refresh()
     }
+
+    func setMenuBarHint(_ visible: Bool) { menuBarHint.isHidden = !visible }
+
+    @objc private func startCapture() { onCapture?() }
 
     private func buildContent() {
         guard let content = window?.contentView else { return }
@@ -150,17 +157,29 @@ final class LibraryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
-        let footer = NSStackView(views: [importButton, spinner, NSView(), deleteButton, openButton])
+        captureButton.bezelStyle = .rounded
+        captureButton.target = self
+        captureButton.action = #selector(startCapture)
+        menuBarHint.textColor = .secondaryLabelColor
+        menuBarHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        menuBarHint.isHidden = true
+        let top = NSStackView(views: [menuBarHint, bar])
+        top.orientation = .vertical
+        top.alignment = .leading
+        top.spacing = 8
+        bar.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true
+        menuBarHint.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true
+        let footer = NSStackView(views: [captureButton, importButton, spinner, NSView(), deleteButton, openButton])
         footer.alignment = .centerY
-        for v in [bar, scroll, empty, footer] {
+        for v in [top, scroll, empty, footer] {
             content.addSubview(v)
             v.translatesAutoresizingMaskIntoConstraints = false
         }
         NSLayoutConstraint.activate([
-            bar.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-            bar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            bar.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            scroll.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 12),
+            top.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            top.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            top.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            scroll.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 12),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10),
@@ -199,6 +218,9 @@ final class LibraryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
                              ("date", L("截图日期", "Capture Date"))] {
             table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(key))?.title = label
         }
+        captureButton.title = L("开始截取（⌃⌥S）", "Start Capture (⌃⌥S)")
+        menuBarHint.stringValue = L("菜单栏放不下卷轴的图标。直接按 ⌃⌥S 开始截图，或按住 ⌘ 把不用的菜单栏图标拖走。",
+                                    "The menu bar has no room for the Living Scroll icon. Press ⌃⌥S to capture, or hold ⌘ and drag unused menu bar icons away.")
         importButton.title = L("打开已有 PNG…", "Open Existing PNG…")
         locationButton.title = EditorCopy.exportLocation
         openButton.title = L("继续编辑", "Continue Editing")

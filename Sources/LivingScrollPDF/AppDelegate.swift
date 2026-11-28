@@ -14,10 +14,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var quitAfterCapture = false
     private let updateChecker = UpdateChecker()
     private var availableRelease: AppRelease?
-    private lazy var library = LibraryWindow(onDelete: { [weak self] id in
-        self?.opening.remove(id)
-        self?.editors.first { $0.documentID == id }?.close()
-    }, onOpen: { [weak self] id in self?.openSavedCapture(id) })
+    private lazy var library: LibraryWindow = {
+        let window = LibraryWindow(onDelete: { [weak self] id in
+            self?.opening.remove(id)
+            self?.editors.first { $0.documentID == id }?.close()
+        }, onOpen: { [weak self] id in self?.openSavedCapture(id) })
+        window.onCapture = { [weak self] in self?.startCapture() }
+        return window
+    }()
+    private var launchedAsLoginItem = false
+    private var menuBarIconHidden = false
+    static let dockIconKey = "showDockIcon"
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: [AppDelegate.dockIconKey: true])
+        if let event = NSAppleEventManager.shared().currentAppleEvent,
+           event.eventID == AEEventID(kAEOpenApplication),
+           event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem) {
+            launchedAsLoginItem = true
+        }
+    }
+
+    /// Clicking the app again in Finder, Launchpad, Spotlight or the Dock always brings a window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { library.present() }
+        return true
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let start = NSMenuItem(title: L("开始截取（⌃⌥S）", "Start Capture (⌃⌥S)"), action: #selector(startCapture), keyEquivalent: "")
+        start.target = self
+        menu.addItem(start)
+        let open = NSMenuItem(title: EditorCopy.library, action: #selector(showLibrary), keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
+        return menu
+    }
+
+    private var hasUserWindow: Bool {
+        NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel) }
+    }
+
+    /// The Dock icon stays on by default. When turned off, it still appears while a window is open,
+    /// so people can always switch back to an open editor.
+    @objc private func updateDockPolicy() {
+        let regular = UserDefaults.standard.bool(forKey: AppDelegate.dockIconKey) || hasUserWindow
+        let policy: NSApplication.ActivationPolicy = regular ? .regular : .accessory
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+    }
+
+    @objc private func windowsChanged(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.updateDockPolicy() }
+    }
+
+    /// A crowded menu bar (or a notch) can push the status icon off screen with no sign to the user.
+    private func checkMenuBarIcon() {
+        var hidden = true
+        if statusItem.isVisible, let window = statusItem.button?.window {
+            let center = NSPoint(x: window.frame.midX, y: window.frame.midY)
+            hidden = !NSScreen.screens.contains { $0.frame.contains(center) } || !window.occlusionState.contains(.visible)
+        }
+        menuBarIconHidden = hidden
+        library.setMenuBarHint(hidden)
+    }
+
+    @objc private func toggleDockIcon(_ sender: NSMenuItem) {
+        let on = !UserDefaults.standard.bool(forKey: AppDelegate.dockIconKey)
+        UserDefaults.standard.set(on, forKey: AppDelegate.dockIconKey)
+        for menu in [statusItem.menu, NSApp.mainMenu?.items.first?.submenu].compactMap({ $0 }) {
+            menu.items.filter { $0.action == #selector(toggleDockIcon(_:)) }.forEach { $0.state = on ? .on : .off }
+        }
+        updateDockPolicy()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
@@ -32,6 +101,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             runEndToEndTest(owner: owner)
             return
         }
+
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowsChanged(_:)), name: name, object: nil)
+        }
+        updateDockPolicy()
+        if !launchedAsLoginItem { library.present() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.checkMenuBarIcon() }
 
         Task {
             let failures = await Task.detached {
@@ -133,6 +209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             language.submenu = languages
             menu.addItem(language)
+            let dock = NSMenuItem(title: L("在 Dock 显示图标", "Show Icon in Dock"), action: #selector(toggleDockIcon(_:)), keyEquivalent: "")
+            dock.target = self
+            dock.state = UserDefaults.standard.bool(forKey: AppDelegate.dockIconKey) ? .on : .off
+            menu.addItem(dock)
             menu.addItem(.separator())
             let tip = NSMenuItem(title: L("请作者喝奶茶", "Buy the Author a Milk Tea"), action: #selector(showTip), keyEquivalent: "")
             tip.target = self
@@ -263,6 +343,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         let app = NSMenuItem()
         app.submenu = NSMenu()
+        for (title, action) in [(L("开始截取（⌃⌥S）", "Start Capture (⌃⌥S)"), #selector(startCapture)), (EditorCopy.library, #selector(showLibrary))] {
+            app.submenu?.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        let dock = NSMenuItem(title: L("在 Dock 显示图标", "Show Icon in Dock"), action: #selector(toggleDockIcon(_:)), keyEquivalent: "")
+        dock.target = self
+        dock.state = UserDefaults.standard.bool(forKey: AppDelegate.dockIconKey) ? .on : .off
+        app.submenu?.addItem(dock)
+        app.submenu?.addItem(.separator())
         app.submenu?.addItem(withTitle: L("退出卷轴PDF", "Quit Living Scroll PDF"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(app)
         let edit = NSMenuItem()
