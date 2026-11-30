@@ -26,6 +26,12 @@ import {
   type BillingPlan,
   asRecord,
 } from "./paddle";
+import {
+  APPLE_ROOT_CA_G3_DER,
+  AppleVerifyError,
+  verifyAppleSignedPayload,
+  type AppleVerifyOptions,
+} from "./apple";
 
 const FREE_DAILY_LIMIT = 5;
 const CODE_TTL_SECONDS = 10 * 60;
@@ -50,7 +56,13 @@ export type Clock = () => number;
 export type WorkerServices = {
   emailSender?: EmailSender;
   paddleClient?: PaddleClient;
+  // Tests inject a generated root here. The production fetch handler never sets it.
+  appleRootDer?: Uint8Array;
 };
+
+const ACCOUNT_COLUMNS =
+  "id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id, paddle_customer_id, apple_account_token";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type AccountRow = {
   id: string;
@@ -61,6 +73,19 @@ type AccountRow = {
   membership_event_at: number | null;
   membership_event_id: string | null;
   paddle_customer_id: string | null;
+  apple_account_token: string | null;
+};
+
+type EntitlementRow = {
+  account_id: string;
+  platform: string;
+  source: string | null;
+  plan: "free" | "member";
+  member_until: string | null;
+  will_renew: number | null;
+  original_transaction_id: string | null;
+  event_at: number | null;
+  event_id: string | null;
 };
 
 type SubscriptionRow = {
@@ -81,6 +106,7 @@ type SessionContext = {
 type RequestBody = Record<string, unknown>;
 
 export default {
+  // Production trusts only the embedded Apple Root CA - G3. Do not pass appleRootDer.
   async fetch(request: Request, env: Env): Promise<Response> {
     return handleRequest(request, env);
   },
@@ -110,6 +136,8 @@ export async function handleRequest(
     if (request.method === "POST" && path === "/billing/checkout/redeem") return redeemCheckout(request, env, now, origin);
     if (request.method === "GET" && path === "/billing/portal") return portal(request, env, now, origin, services);
     if (request.method === "POST" && path === "/paddle/webhook") return paddleWebhook(request, env, now, origin, services);
+    if (request.method === "POST" && path === "/apple/transactions") return appleTransaction(request, env, now, origin, services);
+    if (request.method === "POST" && path === "/apple/notifications") return appleNotification(request, env, now, origin, services);
     if (request.method === "DELETE" && path === "/account") return deleteAccount(request, env, now, origin, services);
     return json({ error: "not_found" }, 404, origin);
   } catch (error) {
@@ -269,6 +297,12 @@ async function verifyCode(request: Request, env: Env, now: number, origin: strin
     await env.DB.prepare(
       "INSERT INTO accounts (id, email, plan, created_at, updated_at) VALUES (?, ?, 'free', ?, ?)",
     ).bind(accountId, email, now, now).run();
+    await env.DB.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, source, plan, member_until, will_renew,
+         original_transaction_id, event_at, event_id, updated_at
+       ) VALUES (?, 'desktop', NULL, 'free', NULL, NULL, NULL, NULL, NULL, ?)`,
+    ).bind(accountId, now).run();
   }
   const token = randomToken(32);
   const tokenHash = await hashSecret(token, pepper(env));
@@ -286,7 +320,8 @@ async function authenticate(request: Request, env: Env, now: number): Promise<Se
   const tokenHash = await hashSecret(token, pepper(env));
   const row = await env.DB.prepare(
     `SELECT a.id, a.email, a.plan, a.member_until, a.membership_verified_at,
-            a.membership_event_at, a.membership_event_id, a.paddle_customer_id, s.expires_at, s.revoked_at
+            a.membership_event_at, a.membership_event_id, a.paddle_customer_id, a.apple_account_token,
+            s.expires_at, s.revoked_at
        FROM sessions s JOIN accounts a ON a.id = s.account_id
       WHERE s.token_hash = ? LIMIT 1`,
   ).bind(tokenHash).first<AccountRow & { expires_at: number; revoked_at: number | null }>();
@@ -323,9 +358,7 @@ async function me(request: Request, env: Env, now: number, origin: string): Prom
 }
 
 async function accountById(db: D1Database, accountId: string): Promise<AccountRow | null> {
-  return db.prepare(
-    "SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id, paddle_customer_id FROM accounts WHERE id = ?",
-  ).bind(accountId).first<AccountRow>();
+  return db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE id = ?`).bind(accountId).first<AccountRow>();
 }
 
 function membershipIsActive(account: AccountRow, now: number): boolean {
@@ -341,7 +374,8 @@ async function mePayload(db: D1Database, account: AccountRow, now: number): Prom
     .bind(account.id, day).first<{ used: number }>();
   const member = membershipIsActive(account, now);
   const used = usage?.used ?? 0;
-  return {
+  const appleAccountToken = await appleAccountTokenForMe(db, account);
+  const payload: Record<string, unknown> = {
     account_id: account.id,
     email: account.email,
     plan: member ? "member" : "free",
@@ -351,7 +385,10 @@ async function mePayload(db: D1Database, account: AccountRow, now: number): Prom
     today_limit: member ? null : FREE_DAILY_LIMIT,
     today_remaining: member ? null : Math.max(0, FREE_DAILY_LIMIT - used),
     server_day: day,
+    platforms: await platformPayload(db, account, now),
   };
+  if (appleAccountToken) payload.apple_account_token = appleAccountToken;
+  return payload;
 }
 
 async function consume(request: Request, env: Env, now: number, origin: string): Promise<Response> {
@@ -624,6 +661,23 @@ async function applyPaddleMembership(
         OR (excluded.occurred_at = subscriptions.occurred_at
             AND excluded.event_id > COALESCE(subscriptions.event_id, ''))`,
   ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID).run();
+  await env.DB.prepare(
+    `INSERT INTO entitlements (
+       account_id, platform, source, plan, member_until, will_renew,
+       original_transaction_id, event_at, event_id, updated_at
+     ) VALUES (?, 'desktop', 'paddle', ?, ?, ?, NULL, ?, ?, ?)
+     ON CONFLICT(account_id, platform) DO UPDATE SET
+       source = excluded.source,
+       plan = excluded.plan,
+       member_until = excluded.member_until,
+       will_renew = excluded.will_renew,
+       event_at = excluded.event_at,
+       event_id = excluded.event_id,
+       updated_at = excluded.updated_at
+     WHERE entitlements.event_at IS NULL
+        OR entitlements.event_at < excluded.event_at
+        OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
+  ).bind(account.id, member ? "member" : "free", effectiveEndsAt, paddleWillRenew(status), occurred, eventID, now).run();
   return true;
 }
 
@@ -658,9 +712,7 @@ async function findAccount(
     if (byTicket) return byTicket;
   }
   if (!email) return null;
-  const byEmail = await db.prepare(
-    "SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id, paddle_customer_id FROM accounts WHERE email = ?",
-  ).bind(email).first<AccountRow>();
+  const byEmail = await db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE email = ?`).bind(email).first<AccountRow>();
   if (!byEmail) return null;
   if (byEmail.paddle_customer_id && byEmail.paddle_customer_id !== customerId) return null;
   const bound = await db.prepare(
@@ -699,8 +751,19 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
     `INSERT OR REPLACE INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at)
      VALUES (?, ?, ?, ?)`,
   ).bind(subscription.id, session.account.id, session.account.email, now));
+  const iosRows = await env.DB.prepare(
+    `SELECT plan, member_until, original_transaction_id FROM entitlements
+      WHERE account_id = ? AND platform = 'ios'`,
+  ).bind(session.account.id).all<{ plan: string; member_until: string | null; original_transaction_id: string | null }>();
+  const appleSubscriptionActive = iosRows.results.some((row) => row.plan === "member" && (untilSeconds(row.member_until) ?? 0) > now);
+  const appleTombstones = iosRows.results.flatMap((row) => row.original_transaction_id ? [env.DB.prepare(
+    `INSERT OR REPLACE INTO deleted_apple_transactions (original_transaction_id, account_id, email, deleted_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(row.original_transaction_id, session.account.id, session.account.email, now)] : []);
   await env.DB.batch([
     ...tombstones,
+    ...appleTombstones,
+    env.DB.prepare("DELETE FROM entitlements WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM reconcile_events WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM usage_events WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM usage_daily WHERE account_id = ?").bind(session.account.id),
@@ -710,5 +773,396 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
     env.DB.prepare("DELETE FROM sessions WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(session.account.id),
   ]);
+  return json({ ok: true, apple_subscription_active: appleSubscriptionActive }, 200, origin);
+}
+
+function untilSeconds(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : null;
+}
+
+function sqlBool(value: number | boolean | string | null | undefined): boolean | null {
+  if (value === null || value === undefined) return null;
+  if (value === true || value === 1 || value === "1") return true;
+  if (value === false || value === 0 || value === "0") return false;
+  return null;
+}
+
+function millisValue(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function isoFromMillis(milliseconds: number): string {
+  return new Date(milliseconds).toISOString();
+}
+
+function paddleWillRenew(status: string): number | null {
+  if (status === "canceled" || status === "paused") return 0;
+  if (status === "active" || status === "trialing" || status === "past_due") return 1;
+  return null;
+}
+
+function appleWillRenew(autoRenewStatus: unknown, subtype: string): number | null {
+  const status = typeof autoRenewStatus === "number"
+    ? autoRenewStatus
+    : typeof autoRenewStatus === "string" && /^-?\d+$/.test(autoRenewStatus.trim())
+      ? Number(autoRenewStatus.trim())
+      : null;
+  if (status === 1) return 1;
+  if (status === 0) return 0;
+  if (subtype === "AUTO_RENEW_ENABLED") return 1;
+  if (subtype === "AUTO_RENEW_DISABLED") return 0;
+  return null;
+}
+
+function appleVerifyOptions(env: Env, now: number, services: WorkerServices, requireIdentity: boolean): AppleVerifyOptions {
+  return {
+    rootDer: services.appleRootDer ?? APPLE_ROOT_CA_G3_DER,
+    now,
+    bundleId: (env.APPLE_BUNDLE_ID || "").trim(),
+    environments: (env.APPLE_ENVIRONMENTS || "").split(",").map((item) => item.trim()).filter((item) => item.length > 0),
+    requireIdentity,
+  };
+}
+
+async function appleAccountTokenForMe(db: D1Database, account: AccountRow): Promise<string | null> {
+  if (UUID_PATTERN.test(account.id)) return null;
+  if (account.apple_account_token) return account.apple_account_token;
+  const created = crypto.randomUUID();
+  await db.prepare("UPDATE accounts SET apple_account_token = ? WHERE id = ? AND apple_account_token IS NULL")
+    .bind(created, account.id).run();
+  const row = await db.prepare("SELECT apple_account_token FROM accounts WHERE id = ?")
+    .bind(account.id).first<{ apple_account_token: string | null }>();
+  return row?.apple_account_token ?? created;
+}
+
+async function platformPayload(db: D1Database, account: AccountRow, now: number): Promise<Record<string, unknown>> {
+  const rows = await db.prepare(
+    `SELECT account_id, platform, source, plan, member_until, will_renew, original_transaction_id, event_at, event_id
+       FROM entitlements WHERE account_id = ?`,
+  ).bind(account.id).all<EntitlementRow>();
+  const desktop = rows.results.find((row) => row.platform === "desktop") ?? null;
+  const ios = rows.results.find((row) => row.platform === "ios") ?? null;
+  const desktopMember = membershipIsActive(account, now);
+  const iosMember = iosIsActive(ios, now);
+  return {
+    desktop: {
+      plan: desktopMember ? "member" : "free",
+      member_until: account.member_until,
+      source: desktop?.source ?? null,
+      will_renew: sqlBool(desktop?.will_renew),
+    },
+    ios: {
+      plan: iosMember ? "member" : "free",
+      member_until: ios?.member_until ?? null,
+      source: ios?.source ?? null,
+      will_renew: sqlBool(ios?.will_renew),
+    },
+  };
+}
+
+function iosIsActive(row: { plan: string; member_until: string | null } | null, now: number): boolean {
+  if (!row || row.plan !== "member") return false;
+  const end = untilSeconds(row.member_until);
+  return end !== null && end > now;
+}
+
+async function accountByAppleToken(db: D1Database, token: string): Promise<AccountRow | null> {
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  return db.prepare(
+    `SELECT ${ACCOUNT_COLUMNS} FROM accounts
+      WHERE LOWER(id) = LOWER(?)
+         OR (apple_account_token IS NOT NULL AND LOWER(apple_account_token) = LOWER(?))
+      LIMIT 1`,
+  ).bind(trimmed, trimmed).first<AccountRow>();
+}
+
+async function iosOwnerId(db: D1Database, original: string): Promise<string | null> {
+  const row = await db.prepare(
+    "SELECT account_id FROM entitlements WHERE platform = 'ios' AND original_transaction_id = ?",
+  ).bind(original).first<{ account_id: string }>();
+  return row?.account_id ?? null;
+}
+
+async function appleOriginalDeleted(db: D1Database, original: string): Promise<boolean> {
+  const row = await db.prepare(
+    "SELECT original_transaction_id FROM deleted_apple_transactions WHERE original_transaction_id = ?",
+  ).bind(original).first<{ original_transaction_id: string }>();
+  return Boolean(row);
+}
+
+async function saveIosEntitlement(
+  db: D1Database,
+  accountId: string,
+  plan: "free" | "member",
+  memberUntil: string | null,
+  willRenew: number | null,
+  original: string,
+  eventAt: number,
+  eventID: string,
+  now: number,
+): Promise<void> {
+  await db.prepare(
+    `INSERT INTO entitlements (
+       account_id, platform, source, plan, member_until, will_renew,
+       original_transaction_id, event_at, event_id, updated_at
+     ) VALUES (?, 'ios', 'apple', ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(account_id, platform) DO UPDATE SET
+       source = excluded.source,
+       plan = excluded.plan,
+       member_until = excluded.member_until,
+       will_renew = COALESCE(excluded.will_renew, entitlements.will_renew),
+       original_transaction_id = excluded.original_transaction_id,
+       event_at = excluded.event_at,
+       event_id = excluded.event_id,
+       updated_at = excluded.updated_at
+     WHERE entitlements.event_at IS NULL
+        OR entitlements.event_at < excluded.event_at
+        OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
+  ).bind(accountId, plan, memberUntil, willRenew, original, eventAt, eventID, now).run();
+}
+
+async function touchIosRenewal(
+  db: D1Database,
+  accountId: string,
+  willRenew: number,
+  original: string,
+  eventAt: number,
+  eventID: string,
+  now: number,
+): Promise<void> {
+  const updated = await db.prepare(
+    `UPDATE entitlements
+        SET will_renew = ?, source = 'apple', original_transaction_id = ?,
+            event_at = ?, event_id = ?, updated_at = ?
+      WHERE account_id = ? AND platform = 'ios'
+        AND (event_at IS NULL OR event_at < ?
+             OR (event_at = ? AND COALESCE(event_id, '') < ?))`,
+  ).bind(willRenew, original, eventAt, eventID, now, accountId, eventAt, eventAt, eventID).run();
+  if ((updated.meta.changes ?? 0) === 1) return;
+  const existing = await db.prepare("SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios'")
+    .bind(accountId).first<{ account_id: string }>();
+  if (existing) return;
+  await db.prepare(
+    `INSERT INTO entitlements (
+       account_id, platform, source, plan, member_until, will_renew,
+       original_transaction_id, event_at, event_id, updated_at
+     ) VALUES (?, 'ios', 'apple', 'free', NULL, ?, ?, ?, ?, ?)`,
+  ).bind(accountId, willRenew, original, eventAt, eventID, now).run();
+}
+
+async function recordAppleNotification(db: D1Database, uuid: string, type: string, signedDate: number, now: number): Promise<void> {
+  await db.prepare(
+    `INSERT OR IGNORE INTO apple_notifications (notification_uuid, notification_type, signed_date, received_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(uuid, type, signedDate, now).run();
+}
+
+async function currentMe(db: D1Database, account: AccountRow, now: number, origin: string): Promise<Response> {
+  const fresh = (await accountById(db, account.id)) ?? account;
+  return json(await mePayload(db, fresh, now), 200, origin);
+}
+
+async function appleTransaction(
+  request: Request,
+  env: Env,
+  now: number,
+  origin: string,
+  services: WorkerServices,
+): Promise<Response> {
+  const session = await requireSession(request, env, now, origin);
+  if (session instanceof Response) return session;
+  const body = await readJson(request);
+  const signed = typeof body?.signed_transaction === "string" ? body.signed_transaction.trim() : "";
+  if (!signed) return json({ error: "apple_signature_invalid" }, 400, origin);
+  let payload: Record<string, unknown>;
+  try {
+    payload = (await verifyAppleSignedPayload(signed, appleVerifyOptions(env, now, services, true))).payload;
+  } catch (error) {
+    if (error instanceof AppleVerifyError) return json({ error: error.code }, 400, origin);
+    throw error;
+  }
+  const original = stringValue(payload.originalTransactionId).trim();
+  const signedDate = millisValue(payload.signedDate);
+  const transactionId = stringValue(payload.transactionId).trim() || original;
+  if (!original || signedDate === null) return json({ error: "apple_signature_invalid" }, 400, origin);
+  if (await appleOriginalDeleted(env.DB, original)) {
+    await logWebhook(env.DB, transactionId, "apple_deleted_transaction", JSON.stringify({ original }), now);
+    return currentMe(env.DB, session.account, now, origin);
+  }
+  const ownerId = await iosOwnerId(env.DB, original);
+  if (ownerId && ownerId !== session.account.id) return json({ error: "apple_transaction_owned" }, 409, origin);
+  const appAccountToken = stringValue(payload.appAccountToken).trim();
+  if (appAccountToken) {
+    const tokenAccount = await accountByAppleToken(env.DB, appAccountToken);
+    if (!tokenAccount) {
+      await logWebhook(env.DB, transactionId, "apple_account_token_not_found", JSON.stringify({ appAccountToken, original }), now);
+      return currentMe(env.DB, session.account, now, origin);
+    }
+    if (tokenAccount.id !== session.account.id) return json({ error: "apple_transaction_owned" }, 409, origin);
+  }
+  const revocation = millisValue(payload.revocationDate);
+  if (revocation !== null) {
+    await saveIosEntitlement(env.DB, session.account.id, "free", isoFromMillis(now * 1000), 0, original, signedDate, transactionId, now);
+  } else {
+    const expires = millisValue(payload.expiresDate);
+    if (expires === null) {
+      await logWebhook(env.DB, transactionId, "apple_missing_expires", JSON.stringify({ original }), now);
+    } else {
+      const member = Math.floor(expires / 1000) > now;
+      await saveIosEntitlement(
+        env.DB, session.account.id, member ? "member" : "free", isoFromMillis(expires), member ? 1 : 0,
+        original, signedDate, transactionId, now,
+      );
+    }
+  }
+  return currentMe(env.DB, session.account, now, origin);
+}
+
+async function appleNotification(
+  request: Request,
+  env: Env,
+  now: number,
+  origin: string,
+  services: WorkerServices,
+): Promise<Response> {
+  const body = await readJson(request);
+  const signed = typeof body?.signedPayload === "string" ? body.signedPayload.trim() : "";
+  if (!signed) return json({ error: "apple_signature_invalid" }, 400, origin);
+  let payload: Record<string, unknown>;
+  try {
+    payload = (await verifyAppleSignedPayload(signed, appleVerifyOptions(env, now, services, true))).payload;
+  } catch (error) {
+    if (error instanceof AppleVerifyError) return json({ error: error.code }, 400, origin);
+    throw error;
+  }
+  const notificationType = stringValue(payload.notificationType).trim();
+  const notificationUUID = stringValue(payload.notificationUUID).trim();
+  const signedDate = millisValue(payload.signedDate);
+  if (!notificationType || !notificationUUID || signedDate === null) return json({ error: "apple_signature_invalid" }, 400, origin);
+  const seen = await env.DB.prepare("SELECT notification_uuid FROM apple_notifications WHERE notification_uuid = ?")
+    .bind(notificationUUID).first<{ notification_uuid: string }>();
+  if (seen) return json({ ok: true, duplicate: true }, 200, origin);
+  const data = asRecord(payload.data);
+  const subtype = stringValue(payload.subtype);
+  let transaction: Record<string, unknown> = {};
+  let renewal: Record<string, unknown> = {};
+  try {
+    const signedTransaction = stringValue(data.signedTransactionInfo).trim();
+    const signedRenewal = stringValue(data.signedRenewalInfo).trim();
+    if (signedTransaction) {
+      transaction = (await verifyAppleSignedPayload(signedTransaction, appleVerifyOptions(env, now, services, true))).payload;
+    }
+    if (signedRenewal) {
+      renewal = (await verifyAppleSignedPayload(signedRenewal, appleVerifyOptions(env, now, services, false))).payload;
+    }
+  } catch (error) {
+    if (error instanceof AppleVerifyError) return json({ error: error.code }, 400, origin);
+    throw error;
+  }
+  const original = stringValue(transaction.originalTransactionId).trim() || stringValue(renewal.originalTransactionId).trim();
+  if (!original) {
+    await logWebhook(env.DB, notificationUUID, "apple_notification_missing_transaction", JSON.stringify({ notificationType }), now);
+    await recordAppleNotification(env.DB, notificationUUID, notificationType, signedDate, now);
+    return json({ ok: true }, 200, origin);
+  }
+  const account = await resolveAppleNotificationAccount(env.DB, original, stringValue(transaction.appAccountToken), notificationUUID, now);
+  if (account) await applyAppleNotification(env.DB, account.id, notificationType, subtype, transaction, renewal, original, signedDate, notificationUUID, now);
+  await recordAppleNotification(env.DB, notificationUUID, notificationType, signedDate, now);
   return json({ ok: true }, 200, origin);
+}
+
+async function resolveAppleNotificationAccount(
+  db: D1Database,
+  original: string,
+  appAccountToken: string,
+  eventID: string,
+  now: number,
+): Promise<AccountRow | null> {
+  if (await appleOriginalDeleted(db, original)) {
+    await logWebhook(db, eventID, "apple_deleted_transaction", JSON.stringify({ original }), now);
+    return null;
+  }
+  const ownerId = await iosOwnerId(db, original);
+  const token = appAccountToken.trim();
+  const tokenAccount = token ? await accountByAppleToken(db, token) : null;
+  if (ownerId) {
+    const owner = await accountById(db, ownerId);
+    if (tokenAccount && owner && tokenAccount.id !== owner.id) {
+      await logWebhook(db, eventID, "apple_transaction_not_transferred", JSON.stringify({
+        original, token_account_id: tokenAccount.id, owner_account_id: owner.id,
+      }), now);
+    }
+    if (owner) return owner;
+  }
+  if (token && !tokenAccount) {
+    await logWebhook(db, eventID, "apple_account_token_not_found", JSON.stringify({ appAccountToken: token, original }), now);
+    return null;
+  }
+  if (tokenAccount) return tokenAccount;
+  await logWebhook(db, eventID, "apple_account_not_found", JSON.stringify({ original }), now);
+  return null;
+}
+
+async function applyAppleNotification(
+  db: D1Database,
+  accountId: string,
+  notificationType: string,
+  subtype: string,
+  transaction: Record<string, unknown>,
+  renewal: Record<string, unknown>,
+  original: string,
+  signedDate: number,
+  notificationUUID: string,
+  now: number,
+): Promise<void> {
+  const renew = appleWillRenew(renewal.autoRenewStatus, subtype);
+  if (notificationType === "SUBSCRIBED" || notificationType === "DID_RENEW") {
+    const expires = millisValue(transaction.expiresDate);
+    if (expires === null) {
+      await logWebhook(db, notificationUUID, "apple_missing_expires", JSON.stringify({ notificationType, original }), now);
+      return;
+    }
+    const member = Math.floor(expires / 1000) > now;
+    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(expires), renew ?? 1, original, signedDate, notificationUUID, now);
+    return;
+  }
+  if (notificationType === "DID_CHANGE_RENEWAL_STATUS") {
+    if (renew === null) {
+      await logWebhook(db, notificationUUID, "apple_renewal_status_missing", JSON.stringify({ original }), now);
+      return;
+    }
+    await touchIosRenewal(db, accountId, renew, original, signedDate, notificationUUID, now);
+    return;
+  }
+  if (notificationType === "EXPIRED" || notificationType === "GRACE_PERIOD_EXPIRED") {
+    const expires = millisValue(transaction.expiresDate);
+    await saveIosEntitlement(db, accountId, "free", expires === null ? isoFromMillis(now * 1000) : isoFromMillis(expires), 0, original, signedDate, notificationUUID, now);
+    return;
+  }
+  if (notificationType === "DID_FAIL_TO_RENEW") {
+    const expires = millisValue(transaction.expiresDate);
+    const grace = millisValue(renewal.gracePeriodExpiresDate);
+    const until = grace !== null && (expires === null || grace > expires) ? grace : expires;
+    if (until === null) {
+      if (renew !== null) await touchIosRenewal(db, accountId, renew, original, signedDate, notificationUUID, now);
+      else await logWebhook(db, notificationUUID, "apple_missing_expires", JSON.stringify({ notificationType, original }), now);
+      return;
+    }
+    const member = Math.floor(until / 1000) > now;
+    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(until), renew, original, signedDate, notificationUUID, now);
+    return;
+  }
+  if (notificationType === "REFUND" || notificationType === "REVOKE") {
+    await saveIosEntitlement(db, accountId, "free", isoFromMillis(now * 1000), 0, original, signedDate, notificationUUID, now);
+    return;
+  }
+  await logWebhook(db, notificationUUID, "apple_notification_ignored", JSON.stringify({ notificationType, original }), now);
 }

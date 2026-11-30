@@ -718,7 +718,8 @@ final class AccountManager {
         let remaining = remote.isMember ? remote.todayRemaining : max(0, (limit ?? LocalUsageLedger.dailyLimit) - used)
         let merged = AccountSnapshot(accountID: remote.accountID, email: remote.email, plan: remote.plan,
                                      memberUntil: remote.memberUntil, membershipVerifiedAt: remote.membershipVerifiedAt,
-                                     todayUsed: used, todayLimit: limit, todayRemaining: remaining, serverDay: serverDay)
+                                     todayUsed: used, todayLimit: limit, todayRemaining: remaining, serverDay: serverDay,
+                                     platforms: remote.platforms)
         let updated = AccountSession(token: session.token, expiresAt: session.expiresAt, account: merged)
         self.session = updated
         store.save(updated)
@@ -737,7 +738,8 @@ final class AccountManager {
                                              plan: session.account.plan, memberUntil: session.account.memberUntil,
                                              membershipVerifiedAt: session.account.membershipVerifiedAt,
                                              todayUsed: used, todayLimit: limit,
-                                             todayRemaining: max(0, limit - used), serverDay: ledger.serverDay)
+                                             todayRemaining: max(0, limit - used), serverDay: ledger.serverDay,
+                                             platforms: session.account.platforms)
         let updated = AccountSession(token: session.token, expiresAt: session.expiresAt, account: updatedAccount)
         self.session = updated
         store.save(updated)

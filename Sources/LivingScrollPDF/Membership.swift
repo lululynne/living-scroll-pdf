@@ -1,5 +1,81 @@
 import Foundation
 
+struct PlatformMembership: Codable, Equatable {
+    let plan: String
+    let memberUntil: Date?
+    let source: String?
+    let willRenew: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case plan, memberUntil = "member_until", source, willRenew = "will_renew"
+    }
+
+    init(plan: String, memberUntil: Date?, source: String?, willRenew: Bool?) {
+        self.plan = plan
+        self.memberUntil = memberUntil
+        self.source = source
+        self.willRenew = willRenew
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        plan = try container.decode(String.self, forKey: .plan)
+        memberUntil = decodeMembershipDate(container, forKey: .memberUntil)
+        source = try container.decodeIfPresent(String.self, forKey: .source)
+        willRenew = try container.decodeIfPresent(Bool.self, forKey: .willRenew)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(plan, forKey: .plan)
+        try encodeMembershipDate(memberUntil, into: &container, forKey: .memberUntil, asISO8601: true)
+        if let source { try container.encode(source, forKey: .source) } else { try container.encodeNil(forKey: .source) }
+        if let willRenew { try container.encode(willRenew, forKey: .willRenew) } else { try container.encodeNil(forKey: .willRenew) }
+    }
+}
+
+struct AccountPlatforms: Codable, Equatable {
+    let desktop: PlatformMembership
+    let ios: PlatformMembership
+
+    static func synthesized(plan: String, memberUntil: Date?) -> AccountPlatforms {
+        AccountPlatforms(
+            desktop: PlatformMembership(plan: plan, memberUntil: memberUntil, source: nil, willRenew: nil),
+            ios: PlatformMembership(plan: "free", memberUntil: nil, source: nil, willRenew: nil))
+    }
+}
+
+enum AccountStatusCopy {
+    static func lines(for snapshot: AccountSnapshot, now: Date = Date()) -> (desktop: String, ios: String) {
+        (desktop: desktopLine(snapshot.platforms.desktop, now: now),
+         ios: phoneLine(snapshot.platforms.ios, now: now))
+    }
+
+    private static func desktopLine(_ membership: PlatformMembership, now: Date) -> String {
+        if membership.plan == "member", let until = membership.memberUntil, until > now {
+            let day = shanghaiDay(until)
+            return L("电脑版：会员（到 \(day)）", "Mac: Member (until \(day))")
+        }
+        return L("电脑版：免费", "Mac: Free")
+    }
+
+    private static func phoneLine(_ membership: PlatformMembership, now: Date) -> String {
+        if membership.plan == "member", let until = membership.memberUntil, until > now {
+            return L("手机版：会员", "iPhone: Member")
+        }
+        return L("手机版：普通", "iPhone: Standard")
+    }
+
+    private static func shanghaiDay(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+}
+
 struct AccountSnapshot: Codable, Equatable {
     let accountID: String
     let email: String
@@ -10,15 +86,18 @@ struct AccountSnapshot: Codable, Equatable {
     let todayLimit: Int?
     let todayRemaining: Int?
     let serverDay: String
+    let platforms: AccountPlatforms
 
     enum CodingKeys: String, CodingKey {
         case accountID = "account_id", email, plan, memberUntil = "member_until",
              membershipVerifiedAt = "membership_verified_at", todayUsed = "today_used",
-             todayLimit = "today_limit", todayRemaining = "today_remaining", serverDay = "server_day"
+             todayLimit = "today_limit", todayRemaining = "today_remaining", serverDay = "server_day",
+             platforms
     }
 
     init(accountID: String, email: String, plan: String, memberUntil: Date?, membershipVerifiedAt: Date?,
-         todayUsed: Int, todayLimit: Int?, todayRemaining: Int?, serverDay: String) {
+         todayUsed: Int, todayLimit: Int?, todayRemaining: Int?, serverDay: String,
+         platforms: AccountPlatforms? = nil) {
         self.accountID = accountID
         self.email = email
         self.plan = plan
@@ -28,6 +107,7 @@ struct AccountSnapshot: Codable, Equatable {
         self.todayLimit = todayLimit
         self.todayRemaining = todayRemaining
         self.serverDay = serverDay
+        self.platforms = platforms ?? AccountPlatforms.synthesized(plan: plan, memberUntil: memberUntil)
     }
 
     init(from decoder: Decoder) throws {
@@ -35,12 +115,14 @@ struct AccountSnapshot: Codable, Equatable {
         accountID = try container.decode(String.self, forKey: .accountID)
         email = try container.decode(String.self, forKey: .email)
         plan = try container.decode(String.self, forKey: .plan)
-        memberUntil = Self.decodeDate(container, forKey: .memberUntil)
-        membershipVerifiedAt = Self.decodeDate(container, forKey: .membershipVerifiedAt)
+        memberUntil = decodeMembershipDate(container, forKey: .memberUntil)
+        membershipVerifiedAt = decodeMembershipDate(container, forKey: .membershipVerifiedAt)
         todayUsed = try container.decodeIfPresent(Int.self, forKey: .todayUsed) ?? 0
         todayLimit = try container.decodeIfPresent(Int.self, forKey: .todayLimit)
         todayRemaining = try container.decodeIfPresent(Int.self, forKey: .todayRemaining)
         serverDay = try container.decodeIfPresent(String.self, forKey: .serverDay) ?? ""
+        platforms = try container.decodeIfPresent(AccountPlatforms.self, forKey: .platforms)
+            ?? AccountPlatforms.synthesized(plan: plan, memberUntil: memberUntil)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -48,42 +130,44 @@ struct AccountSnapshot: Codable, Equatable {
         try container.encode(accountID, forKey: .accountID)
         try container.encode(email, forKey: .email)
         try container.encode(plan, forKey: .plan)
-        try Self.encodeDate(memberUntil, into: &container, forKey: .memberUntil, asISO8601: true)
-        try Self.encodeDate(membershipVerifiedAt, into: &container, forKey: .membershipVerifiedAt, asISO8601: false)
+        try encodeMembershipDate(memberUntil, into: &container, forKey: .memberUntil, asISO8601: true)
+        try encodeMembershipDate(membershipVerifiedAt, into: &container, forKey: .membershipVerifiedAt, asISO8601: false)
         try container.encode(todayUsed, forKey: .todayUsed)
         try container.encodeIfPresent(todayLimit, forKey: .todayLimit)
         try container.encodeIfPresent(todayRemaining, forKey: .todayRemaining)
         try container.encode(serverDay, forKey: .serverDay)
+        try container.encode(platforms, forKey: .platforms)
     }
 
-    private static func decodeDate(_ container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Date? {
-        if let string = try? container.decode(String.self, forKey: key) {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            return formatter.date(from: string) ?? ISO8601DateFormatter().date(from: string)
-        }
-        if let timestamp = try? container.decode(Double.self, forKey: key) {
-            return Date(timeIntervalSince1970: timestamp)
-        }
-        return nil
-    }
+    /// Desktop membership only. A phone subscription never makes this true.
+    var isMember: Bool { platforms.desktop.plan == "member" }
+}
 
-    private static func encodeDate(_ date: Date?, into container: inout KeyedEncodingContainer<CodingKeys>,
-                                   forKey key: CodingKeys, asISO8601: Bool) throws {
-        guard let date else {
-            try container.encodeNil(forKey: key)
-            return
-        }
-        if asISO8601 {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            try container.encode(formatter.string(from: date), forKey: key)
-        } else {
-            try container.encode(date.timeIntervalSince1970, forKey: key)
-        }
+fileprivate func decodeMembershipDate<K: CodingKey>(_ container: KeyedDecodingContainer<K>, forKey key: K) -> Date? {
+    if let string = try? container.decode(String.self, forKey: key) {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: string) ?? ISO8601DateFormatter().date(from: string)
     }
+    if let timestamp = try? container.decode(Double.self, forKey: key) {
+        return Date(timeIntervalSince1970: timestamp)
+    }
+    return nil
+}
 
-    var isMember: Bool { plan == "member" }
+fileprivate func encodeMembershipDate<K: CodingKey>(_ date: Date?, into container: inout KeyedEncodingContainer<K>,
+                                                    forKey key: K, asISO8601: Bool) throws {
+    guard let date else {
+        try container.encodeNil(forKey: key)
+        return
+    }
+    if asISO8601 {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        try container.encode(formatter.string(from: date), forKey: key)
+    } else {
+        try container.encode(date.timeIntervalSince1970, forKey: key)
+    }
 }
 
 struct AccountSession: Codable, Equatable {
@@ -110,8 +194,9 @@ enum Membership {
     /// The server's last successful account response is mirrored as non-secret
     /// metadata. The session token itself lives only in Keychain.
     static func updateMirror(_ account: AccountSnapshot, defaults: UserDefaults = .standard) {
-        defaults.set(account.plan, forKey: planKey)
-        if let memberUntil = account.memberUntil {
+        let desktop = account.platforms.desktop
+        defaults.set(desktop.plan, forKey: planKey)
+        if let memberUntil = desktop.memberUntil {
             defaults.set(memberUntil.timeIntervalSince1970, forKey: memberUntilKey)
         } else {
             defaults.removeObject(forKey: memberUntilKey)
@@ -155,13 +240,13 @@ enum Membership {
     }
 
     static func isActiveMember(_ snapshot: AccountSnapshot?, now: Date = Date()) -> Bool {
-        guard let snapshot, snapshot.isMember, let until = snapshot.memberUntil else { return false }
+        guard let desktop = snapshot?.platforms.desktop, desktop.plan == "member", let until = desktop.memberUntil else { return false }
         return until > now
     }
 
     static func allowsSnapshot(_ snapshot: AccountSnapshot?, now: Date = Date()) -> Bool {
-        guard let snapshot, snapshot.isMember else { return false }
-        if let until = snapshot.memberUntil, until > now { return true }
+        guard let snapshot, snapshot.platforms.desktop.plan == "member" else { return false }
+        if let until = snapshot.platforms.desktop.memberUntil, until > now { return true }
         if let verified = snapshot.membershipVerifiedAt, now < verified.addingTimeInterval(offlineGrace) { return true }
         return false
     }

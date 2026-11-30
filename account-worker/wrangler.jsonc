@@ -13,7 +13,9 @@
     "WEB_ORIGIN": "https://scroll.mymomentsmaker.com",
     "EMAIL_FROM": "no-reply@example.invalid",
     "AUTH_REQUEST_LIMIT": "5",
-    "AUTH_REQUEST_WINDOW_SECONDS": "900"
+    "AUTH_REQUEST_WINDOW_SECONDS": "900",
+    "APPLE_BUNDLE_ID": "io.github.lululynne.livingscrollpdf.ios",
+    "APPLE_ENVIRONMENTS": "Sandbox,Production"
   },
   "d1_databases": [
     {

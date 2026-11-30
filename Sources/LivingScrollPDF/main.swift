@@ -1,6 +1,7 @@
 import AppKit
 
-if CommandLine.arguments.dropFirst().first == "selftest" {
+let launchCommand = CommandLine.arguments.dropFirst().first
+if launchCommand == "selftest" || launchCommand == "--selftest" {
     exit(SelfTest.run())
 }
 if CommandLine.arguments.dropFirst().first == "replay" {

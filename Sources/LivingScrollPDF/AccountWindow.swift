@@ -10,11 +10,13 @@ final class AccountWindow: NSWindowController {
     private let requestButton = NSButton()
     private let verifyButton = NSButton()
     private let status = NSTextField(wrappingLabelWithString: "")
+    private let desktopStatus = NSTextField(labelWithString: "")
+    private let phoneStatus = NSTextField(labelWithString: "")
     private let stack = NSStackView()
 
     init(manager: AccountManager? = nil) {
         self.manager = manager ?? .shared
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 240),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 320),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: window)
         window.isReleasedWhenClosed = false
@@ -26,6 +28,16 @@ final class AccountWindow: NSWindowController {
 
     func present() {
         applyLanguage()
+        if let account = manager.account {
+            let lines = AccountStatusCopy.lines(for: account)
+            desktopStatus.stringValue = lines.desktop
+            phoneStatus.stringValue = lines.ios
+            desktopStatus.isHidden = false
+            phoneStatus.isHidden = false
+        } else {
+            desktopStatus.isHidden = true
+            phoneStatus.isHidden = true
+        }
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -55,13 +67,17 @@ final class AccountWindow: NSWindowController {
         status.textColor = .secondaryLabelColor
         status.maximumNumberOfLines = 3
         status.isHidden = true
+        desktopStatus.textColor = .labelColor
+        phoneStatus.textColor = .labelColor
+        desktopStatus.isHidden = true
+        phoneStatus.isHidden = true
         let emailRow = NSStackView(views: [email, requestButton])
         emailRow.orientation = .horizontal
         emailRow.spacing = 8
         let codeRow = NSStackView(views: [code, verifyButton])
         codeRow.orientation = .horizontal
         codeRow.spacing = 8
-        for view in [emailRow, codeRow, status] { stack.addArrangedSubview(view) }
+        for view in [desktopStatus, phoneStatus, emailRow, codeRow, status] { stack.addArrangedSubview(view) }
         content.addSubview(stack)
         stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([

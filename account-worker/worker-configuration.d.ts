@@ -11,6 +11,8 @@ interface Env {
   PADDLE_API_KEY: string;
   PADDLE_WEBHOOK_SECRET: string;
   SESSION_PEPPER: string;
+  APPLE_BUNDLE_ID?: string;
+  APPLE_ENVIRONMENTS?: string;
   TEST_MIGRATIONS?: Array<{ name: string; queries: string[] }>;
 }
 

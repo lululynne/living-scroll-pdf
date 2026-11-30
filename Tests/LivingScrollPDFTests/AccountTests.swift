@@ -183,7 +183,54 @@ final class AccountTests: XCTestCase {
         }
         let snapshot = try await api.me(token: "token")
         XCTAssertEqual(snapshot.todayRemaining, 3)
+        XCTAssertEqual(snapshot.platforms.desktop.plan, "free")
+        XCTAssertNil(snapshot.platforms.desktop.memberUntil)
+        XCTAssertNil(snapshot.platforms.desktop.source)
+        XCTAssertNil(snapshot.platforms.desktop.willRenew)
+        XCTAssertEqual(snapshot.platforms.ios, PlatformMembership(plan: "free", memberUntil: nil, source: nil, willRenew: nil))
+        XCTAssertEqual(AccountStatusCopy.lines(for: snapshot, now: testNow).ios, L("手机版：普通", "iPhone: Standard"))
+        let legacyMember = """
+        {"account_id":"acct-test","email":"person@example.com","plan":"member","member_until":"2027-11-30T00:00:00.000Z","membership_verified_at":1700000000,"today_used":0,"server_day":"2026-11-25"}
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AccountSnapshot.self, from: legacyMember)
+        XCTAssertEqual(decoded.platforms.desktop.plan, "member")
+        XCTAssertEqual(decoded.platforms.desktop.memberUntil, accountTestDate("2027-11-30T00:00:00Z"))
+        XCTAssertNil(decoded.platforms.desktop.source)
+        XCTAssertNil(decoded.platforms.desktop.willRenew)
+        XCTAssertEqual(decoded.platforms.ios.plan, "free")
         XCTAssertEqual(seen?.value(forHTTPHeaderField: "Authorization"), "Bearer token")
+    }
+
+    func testAccountStatusShowsDesktopAndPhoneOnSeparateLines() {
+        let until = accountTestDate("2027-11-30T00:00:00+08:00")
+        let snapshot = AccountSnapshot(
+            accountID: "acct", email: "person@example.com", plan: "member",
+            memberUntil: until, membershipVerifiedAt: testNow,
+            todayUsed: 0, todayLimit: nil, todayRemaining: nil, serverDay: "2026-11-30",
+            platforms: AccountPlatforms(
+                desktop: PlatformMembership(plan: "member", memberUntil: until, source: "paddle", willRenew: true),
+                ios: PlatformMembership(plan: "free", memberUntil: nil, source: nil, willRenew: nil)))
+        let lines = AccountStatusCopy.lines(for: snapshot, now: testNow)
+        XCTAssertEqual(lines.desktop, L("电脑版：会员（到 2027-11-30）", "Mac: Member (until 2027-11-30)"))
+        XCTAssertEqual(lines.ios, L("手机版：普通", "iPhone: Standard"))
+    }
+
+    func testPhoneMembershipDoesNotUnlockDesktopFeatures() {
+        let future = testNow.addingTimeInterval(30 * 24 * 60 * 60)
+        let trap = AccountSnapshot(
+            accountID: "acct", email: "person@example.com", plan: "member",
+            memberUntil: future, membershipVerifiedAt: testNow,
+            todayUsed: 0, todayLimit: nil, todayRemaining: nil, serverDay: "2026-11-25",
+            platforms: AccountPlatforms(
+                desktop: PlatformMembership(plan: "free", memberUntil: nil, source: nil, willRenew: nil),
+                ios: PlatformMembership(plan: "member", memberUntil: future, source: "apple", willRenew: true)))
+        XCTAssertFalse(Membership.allows(.cropSection, account: trap, environment: [:], now: testNow))
+        XCTAssertFalse(Membership.isActiveMember(trap, now: testNow))
+        XCTAssertFalse(Membership.allowsSnapshot(trap, now: testNow))
+        XCTAssertFalse(trap.isMember)
+        let lines = AccountStatusCopy.lines(for: trap, now: testNow)
+        XCTAssertEqual(lines.desktop, L("电脑版：免费", "Mac: Free"))
+        XCTAssertEqual(lines.ios, L("手机版：会员", "iPhone: Member"))
     }
 
     @MainActor

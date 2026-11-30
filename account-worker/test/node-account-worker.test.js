@@ -1,9 +1,19 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { handleRequest, serverDayFor } from "../src/index.ts";
+import { hashSecret } from "../src/crypto.ts";
 import { FakeEmailSender } from "../src/email.ts";
 import { FakePaddleClient, FetchPaddleClient } from "../src/paddle.ts";
+import {
+  APPLE_ROOT_CA_G3_DER,
+  APPLE_ROOT_CA_G3_SHA256,
+  certificateSignedBy,
+  parseCertificate,
+  verifyAppleSignedPayload,
+} from "../src/apple.ts";
+import { makeChain, signJws, tamperJws } from "./apple-chain.js";
 
 class Prepared {
   constructor(db, sql, values = []) {
@@ -53,6 +63,8 @@ const env = {
   EMAIL_FROM: "no-reply@example.invalid",
   AUTH_REQUEST_LIMIT: "5",
   AUTH_REQUEST_WINDOW_SECONDS: "900",
+  APPLE_BUNDLE_ID: "io.github.lululynne.livingscrollpdf.ios",
+  APPLE_ENVIRONMENTS: "Sandbox,Production",
 };
 
 const emailSender = new FakeEmailSender();
@@ -71,14 +83,23 @@ function request(path, init = {}, token) {
   return new Request(`https://api.example.invalid${path}`, { ...init, headers });
 }
 
-async function call(path, init = {}, token) {
-  return handleRequest(request(path, init, token), env, () => now, { emailSender, paddleClient: paddle });
+const testChain = makeChain();
+
+async function call(path, init = {}, token, services = {}) {
+  return handleRequest(request(path, init, token), env, () => now, { emailSender, paddleClient: paddle, ...services });
+}
+
+function appleCall(path, init = {}, token) {
+  return call(path, init, token, { appleRootDer: testChain.rootDer });
 }
 
 async function body(response) { return response.json(); }
 
 async function clear() {
   env.DB.batch([
+    env.DB.prepare("DELETE FROM apple_notifications"),
+    env.DB.prepare("DELETE FROM deleted_apple_transactions"),
+    env.DB.prepare("DELETE FROM entitlements"),
     env.DB.prepare("DELETE FROM deleted_paddle_subscriptions"),
     env.DB.prepare("DELETE FROM reconcile_events"),
     env.DB.prepare("DELETE FROM usage_events"),
@@ -416,5 +437,304 @@ describe("grok review regressions", () => {
     const oldBody = JSON.stringify(old);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(oldBody) }, body: oldBody })).status).toBe(200);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM accounts WHERE email = 'deleted@example.com'").first().count).toBe(0);
+  });
+});
+
+function transactionPayload(accountId, overrides = {}) {
+  return {
+    transactionId: `tx_${crypto.randomUUID()}`,
+    originalTransactionId: "orig_ios_1",
+    bundleId: env.APPLE_BUNDLE_ID,
+    productId: "io.github.lululynne.livingscrollpdf.ios.member.monthly",
+    expiresDate: (now + 30 * 86400) * 1000,
+    appAccountToken: accountId,
+    environment: "Sandbox",
+    signedDate: now * 1000,
+    ...overrides,
+  };
+}
+
+function renewalPayload(originalTransactionId, autoRenewStatus, extra = {}) {
+  return { originalTransactionId, autoRenewStatus, environment: "Sandbox", ...extra };
+}
+
+function signedNotification(type, transaction, renewal, overrides = {}) {
+  const chain = overrides.chain ?? testChain;
+  const payload = {
+    notificationType: type,
+    subtype: overrides.subtype,
+    notificationUUID: overrides.notificationUUID ?? crypto.randomUUID(),
+    signedDate: overrides.signedDate ?? now * 1000,
+    data: {
+      bundleId: overrides.bundleId ?? env.APPLE_BUNDLE_ID,
+      environment: overrides.environment ?? "Sandbox",
+      signedTransactionInfo: signJws(transaction, chain),
+      signedRenewalInfo: renewal ? signJws(renewal, chain) : undefined,
+    },
+  };
+  return signJws(payload, chain);
+}
+
+async function postNotification(jws) {
+  return appleCall("/apple/notifications", { method: "POST", body: JSON.stringify({ signedPayload: jws }) });
+}
+
+function postTransaction(token, jws) {
+  return appleCall("/apple/transactions", {
+    method: "POST",
+    body: JSON.stringify({ signed_transaction: jws }),
+  }, token);
+}
+
+describe("apple purchases and separate platform membership", () => {
+  const verifyOptions = () => ({
+    rootDer: testChain.rootDer,
+    now,
+    bundleId: env.APPLE_BUNDLE_ID,
+    environments: ["Sandbox", "Production"],
+  });
+
+  it("keeps existing desktop columns unchanged when entitlements are introduced", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(migrations[0]);
+    db.exec(migrations[1]);
+    db.prepare(
+      `INSERT INTO accounts (
+         id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id,
+         paddle_customer_id, created_at, updated_at
+       ) VALUES (?, ?, 'member', ?, ?, ?, ?, ?, ?, ?)`,
+    ).run("acct-member", "member@example.com", "2027-01-01T00:00:00.000Z", 100, 90, "evt-old", "ctm_old", 1, 2);
+    db.prepare("INSERT INTO accounts (id, email, plan, created_at, updated_at) VALUES ('acct-free', 'free@example.com', 'free', 3, 4)").run();
+    const before = db.prepare("SELECT * FROM accounts ORDER BY id").all();
+    db.exec(migrations[2]);
+    const after = db.prepare(
+      `SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id,
+              paddle_customer_id, created_at, updated_at
+         FROM accounts ORDER BY id`,
+    ).all();
+    expect(after).toEqual(before);
+    expect(db.prepare("SELECT apple_account_token FROM accounts WHERE id = 'acct-member'").get().apple_account_token).toBeNull();
+    expect(db.prepare("SELECT * FROM entitlements WHERE account_id = 'acct-member'").get()).toMatchObject({
+      platform: "desktop", source: "paddle", plan: "member", member_until: "2027-01-01T00:00:00.000Z",
+      will_renew: null, original_transaction_id: null, event_at: 90, event_id: "evt-old", updated_at: 2,
+    });
+    expect(db.prepare("SELECT source, plan, member_until, event_at FROM entitlements WHERE account_id = 'acct-free'").get()).toEqual({
+      source: null, plan: "free", member_until: null, event_at: null,
+    });
+  });
+
+  it("adds platforms to /me and keeps the desktop projection on the old fields", async () => {
+    const token = await login("platforms@example.com");
+    const me = await body(await call("/me", {}, token));
+    expect(me.plan).toBe("free");
+    expect(me.member_until).toBeNull();
+    expect(me.today_limit).toBe(5);
+    expect(me).not.toHaveProperty("apple_account_token");
+    expect(me.platforms).toEqual({
+      desktop: { plan: "free", member_until: null, source: null, will_renew: null },
+      ios: { plan: "free", member_until: null, source: null, will_renew: null },
+    });
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'platforms@example.com'").first();
+    const checkout = await body(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
+    expect((await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket, source: "test-platforms" }) })).status).toBe(200);
+    const purchased = subscriptionEvent("subscription.activated", {
+      status: "active",
+      id: "sub_platforms",
+      custom_data: { account_id: account.id },
+    });
+    const raw = JSON.stringify(purchased);
+    expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(raw) }, body: raw })).status).toBe(200);
+    const member = await body(await call("/me", {}, token));
+    expect(member.plan).toBe("member");
+    expect(member.today_limit).toBeNull();
+    expect(member.platforms.desktop.plan).toBe("member");
+    expect(member.platforms.desktop.source).toBe("paddle");
+    expect(member.platforms.desktop.will_renew).toBe(true);
+    expect(member.platforms.desktop.member_until).toBe(member.member_until);
+    expect(member.platforms.ios).toEqual({ plan: "free", member_until: null, source: null, will_renew: null });
+    expect(account.id).toBe(member.account_id);
+  });
+
+  it("returns a stable apple account token only when the account id is not a UUID", async () => {
+    const id = "legacy-account";
+    const token = "legacy-session-token";
+    const tokenHash = await hashSecret(token, env.SESSION_PEPPER);
+    env.DB.prepare("INSERT INTO accounts (id, email, plan, created_at, updated_at) VALUES (?, 'legacy@example.com', 'free', ?, ?)").bind(id, now, now).run();
+    env.DB.prepare("INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)").bind(tokenHash, id, now, now + 86400, now).run();
+    const first = await body(await call("/me", {}, token));
+    const second = await body(await call("/me", {}, token));
+    expect(first.apple_account_token).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(second.apple_account_token).toBe(first.apple_account_token);
+    expect(first.account_id).toBe(id);
+  });
+
+  it("verifies a generated chain and rejects tampering, the wrong chain, expiry, bundle, and environment", async () => {
+    const root = parseCertificate(APPLE_ROOT_CA_G3_DER);
+    expect(createHash("sha256").update(APPLE_ROOT_CA_G3_DER).digest("hex")).toBe(APPLE_ROOT_CA_G3_SHA256);
+    expect(root.curve).toBe("P-384");
+    expect(root.hash).toBe("SHA-384");
+    await expect(certificateSignedBy(root, root)).resolves.toBe(true);
+
+    const payload = transactionPayload("11111111-1111-4111-8111-111111111111");
+    const signed = signJws(payload, testChain, { includeRoot: true });
+    await expect(verifyAppleSignedPayload(signed, verifyOptions())).resolves.toMatchObject({
+      payload: { originalTransactionId: "orig_ios_1" },
+    });
+    await expect(verifyAppleSignedPayload(tamperJws(signed), verifyOptions())).rejects.toMatchObject({ code: "apple_signature_invalid" });
+    await expect(verifyAppleSignedPayload(signJws(payload, makeChain({ breakLeaf: true })), verifyOptions())).rejects.toMatchObject({ code: "apple_signature_invalid" });
+    await expect(verifyAppleSignedPayload(signJws(payload, makeChain({
+      leafNotBefore: new Date("2019-01-01T00:00:00Z"),
+      leafNotAfter: new Date("2020-01-01T00:00:00Z"),
+    })), verifyOptions())).rejects.toMatchObject({ code: "apple_signature_invalid" });
+    await expect(verifyAppleSignedPayload(signJws(payload, makeChain({ omitLeafOid: true })), verifyOptions())).rejects.toMatchObject({ code: "apple_signature_invalid" });
+    await expect(verifyAppleSignedPayload(signJws(payload, makeChain({ omitIntermediateOid: true })), verifyOptions())).rejects.toMatchObject({ code: "apple_signature_invalid" });
+    await expect(verifyAppleSignedPayload(signJws({ ...payload, bundleId: "io.other.app" }, testChain), verifyOptions())).rejects.toMatchObject({ code: "apple_bundle_mismatch" });
+    await expect(verifyAppleSignedPayload(signJws({ ...payload, environment: "Xcode" }, testChain), verifyOptions())).rejects.toMatchObject({ code: "apple_environment_mismatch" });
+  });
+
+  it("binds an Apple transaction to the signed-in account and refuses a foreign or unknown token", async () => {
+    const token = await login("ios-buyer@example.com");
+    const other = await login("ios-other@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-buyer@example.com'").first();
+    const stranger = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-other@example.com'").first();
+    const missing = await body(await postTransaction(token, signJws(transactionPayload("99999999-9999-4999-8999-999999999999", {
+      originalTransactionId: "orig_missing_token",
+    }), testChain)));
+    expect(missing.platforms.ios.plan).toBe("free");
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_missing_token'").first().count).toBe(0);
+
+    const bound = await body(await postTransaction(token, signJws(transactionPayload(account.id, { originalTransactionId: "orig_bound" }), testChain)));
+    expect(bound.plan).toBe("free");
+    expect(bound.today_limit).toBe(5);
+    expect(bound.platforms.desktop.plan).toBe("free");
+    expect(bound.platforms.ios.plan).toBe("member");
+    expect(bound.platforms.ios.source).toBe("apple");
+    expect(bound.platforms.ios.will_renew).toBe(true);
+    expect(env.DB.prepare("SELECT plan, member_until FROM accounts WHERE id = ?").bind(account.id).first()).toMatchObject({ plan: "free", member_until: null });
+
+    const owned = await postTransaction(other, signJws(transactionPayload(stranger.id, {
+      originalTransactionId: "orig_bound", transactionId: "tx_owned_again", signedDate: (now + 10) * 1000,
+    }), testChain));
+    expect(owned.status).toBe(409);
+    expect(await body(owned)).toEqual({ error: "apple_transaction_owned" });
+
+    const pointedElsewhere = await postTransaction(token, signJws(transactionPayload(stranger.id, {
+      originalTransactionId: "orig_other_token",
+    }), testChain));
+    expect(pointedElsewhere.status).toBe(409);
+    const untrusted = await call("/apple/transactions", {
+      method: "POST",
+      body: JSON.stringify({ signed_transaction: signJws(transactionPayload(account.id, { originalTransactionId: "orig_untrusted" }), testChain) }),
+    }, token);
+    expect(untrusted.status).toBe(400);
+    expect(await body(untrusted)).toEqual({ error: "apple_signature_invalid" });
+  });
+
+  it("applies Apple notifications idempotently, ignores older events, and ends a refund immediately", async () => {
+    const token = await login("ios-notify@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-notify@example.com'").first();
+    const original = "orig_notify";
+    const subscribed = transactionPayload(account.id, { originalTransactionId: original, expiresDate: (now + 40 * 86400) * 1000 });
+    expect((await postNotification(signedNotification("SUBSCRIBED", subscribed, renewalPayload(original, 1), {
+      notificationUUID: "note-subscribed",
+    }))).status).toBe(200);
+    const duplicate = await postNotification(signedNotification("REFUND", subscribed, renewalPayload(original, 0), {
+      notificationUUID: "note-subscribed", signedDate: (now + 50) * 1000,
+    }));
+    expect(duplicate.status).toBe(200);
+    expect(await body(duplicate)).toMatchObject({ duplicate: true });
+    let me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("member");
+    expect(me.platforms.ios.will_renew).toBe(true);
+    expect(me.today_limit).toBe(5);
+    expect(me.plan).toBe("free");
+
+    expect((await postNotification(signedNotification("DID_CHANGE_RENEWAL_STATUS", subscribed, renewalPayload(original, 0), {
+      notificationUUID: "note-renewal", subtype: "AUTO_RENEW_DISABLED", signedDate: (now + 20) * 1000,
+    }))).status).toBe(200);
+    me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("member");
+    expect(me.platforms.ios.will_renew).toBe(false);
+    const until = me.platforms.ios.member_until;
+
+    expect((await postNotification(signedNotification("DID_RENEW", transactionPayload(account.id, {
+      originalTransactionId: original, expiresDate: (now + 70 * 86400) * 1000, signedDate: (now + 30) * 1000,
+    }), renewalPayload(original, 1), {
+      notificationUUID: "note-renew", signedDate: (now + 30) * 1000,
+    }))).status).toBe(200);
+    me = await body(await call("/me", {}, token));
+    expect(Date.parse(me.platforms.ios.member_until)).toBeGreaterThan(Date.parse(until));
+
+    expect((await postNotification(signedNotification("REFUND", transactionPayload(account.id, {
+      originalTransactionId: original, expiresDate: (now + 90 * 86400) * 1000,
+    }), renewalPayload(original, 1), {
+      notificationUUID: "note-old-refund", signedDate: (now + 10) * 1000,
+    }))).status).toBe(200);
+    me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("member");
+
+    expect((await postNotification(signedNotification("REFUND", transactionPayload(account.id, {
+      originalTransactionId: original, expiresDate: (now + 90 * 86400) * 1000,
+    }), renewalPayload(original, 1), {
+      notificationUUID: "note-refund", signedDate: (now + 40) * 1000,
+    }))).status).toBe(200);
+    me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("free");
+    expect(me.platforms.ios.will_renew).toBe(false);
+    expect(Date.parse(me.platforms.ios.member_until) / 1000).toBeLessThanOrEqual(now);
+    expect(me.today_limit).toBe(5);
+    expect(env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(account.id).first().plan).toBe("free");
+
+    const consumed = await call("/usage/consume", { method: "POST", body: JSON.stringify({ capture_id: "ios-does-not-unlock" }) }, token);
+    expect(consumed.status).toBe(200);
+    expect((await body(consumed)).charged).toBe(true);
+  });
+
+  it("ends expired Apple membership, keeps billing retry inside grace, and does not revive a deleted account", async () => {
+    const token = await login("ios-end@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-end@example.com'").first();
+    const original = "orig_end";
+    const active = transactionPayload(account.id, { originalTransactionId: original });
+    expect((await postNotification(signedNotification("SUBSCRIBED", active, renewalPayload(original, 1)))).status).toBe(200);
+    expect((await postNotification(signedNotification("EXPIRED", transactionPayload(account.id, {
+      originalTransactionId: original, expiresDate: (now + 10 * 86400) * 1000,
+    }), renewalPayload(original, 0), { signedDate: (now + 5) * 1000 }))).status).toBe(200);
+    let me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("free");
+
+    expect((await postNotification(signedNotification("DID_RENEW", transactionPayload(account.id, {
+      originalTransactionId: original, expiresDate: (now + 20 * 86400) * 1000,
+    }), renewalPayload(original, 1), { signedDate: (now + 6) * 1000 }))).status).toBe(200);
+    expect((await postNotification(signedNotification("DID_FAIL_TO_RENEW", transactionPayload(account.id, {
+      originalTransactionId: original, expiresDate: (now - 60) * 1000,
+    }), renewalPayload(original, 1, { gracePeriodExpiresDate: (now + 5 * 86400) * 1000 }), {
+      signedDate: (now + 7) * 1000,
+    }))).status).toBe(200);
+    me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("member");
+    expect(me.plan).toBe("free");
+    expect(me.today_limit).toBe(5);
+
+    expect((await postNotification(signedNotification("REVOKE", active, renewalPayload(original, 0), {
+      signedDate: (now + 8) * 1000,
+    }))).status).toBe(200);
+    const removed = await call("/account", { method: "DELETE" }, token);
+    expect(removed.status).toBe(200);
+    expect(await body(removed)).toEqual({ ok: true, apple_subscription_active: false });
+
+    const live = await login("ios-live-delete@example.com");
+    const liveAccount = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-live-delete@example.com'").first();
+    expect((await postTransaction(live, signJws(transactionPayload(liveAccount.id, { originalTransactionId: "orig_live" }), testChain))).status).toBe(200);
+    const deleting = await call("/account", { method: "DELETE" }, live);
+    expect(await body(deleting)).toEqual({ ok: true, apple_subscription_active: true });
+    const again = await login("ios-live-delete@example.com");
+    const revived = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-live-delete@example.com'").first();
+    expect(revived.id).not.toBe(liveAccount.id);
+    expect((await postNotification(signedNotification("DID_RENEW", transactionPayload(revived.id, {
+      originalTransactionId: "orig_live", expiresDate: (now + 30 * 86400) * 1000,
+    }), renewalPayload("orig_live", 1), { signedDate: (now + 20) * 1000 }))).status).toBe(200);
+    const after = await body(await call("/me", {}, again));
+    expect(after.platforms.ios.plan).toBe("free");
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_live'").first().count).toBe(0);
   });
 });

@@ -106,6 +106,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             account.tag = 7101
             account.isEnabled = false
             menu.addItem(account)
+            let desktopMembership = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            desktopMembership.tag = 7111
+            desktopMembership.isEnabled = false
+            desktopMembership.isHidden = true
+            menu.addItem(desktopMembership)
+            let phoneMembership = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            phoneMembership.tag = 7112
+            phoneMembership.isEnabled = false
+            phoneMembership.isHidden = true
+            menu.addItem(phoneMembership)
             let upgrade = NSMenuItem(title: L("升级会员…", "Upgrade Membership…"), action: #selector(upgradeMembership), keyEquivalent: "")
             upgrade.tag = 7102
             upgrade.target = self
@@ -201,20 +211,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 L("恢复默认（桌面『\(name)』）", "Restore Default (“\(name)” on Desktop)")
         }
         let accountItem = menu.items.first { $0.tag == 7101 }
+        let desktopItem = menu.items.first { $0.tag == 7111 }
+        let phoneItem = menu.items.first { $0.tag == 7112 }
         let upgrade = menu.items.first { $0.tag == 7102 }
         let manage = menu.items.first { $0.tag == 7103 }
         let logout = menu.items.first { $0.tag == 7104 }
         let deleteAccount = menu.items.first { $0.tag == 7105 }
         if let account = AccountManager.shared.account {
+            let lines = AccountStatusCopy.lines(for: account)
+            accountItem?.title = L("账户：\(account.email)", "Account: \(account.email)")
+            accountItem?.isEnabled = false
+            desktopItem?.title = lines.desktop
+            desktopItem?.isEnabled = false
+            desktopItem?.isHidden = false
+            phoneItem?.title = lines.ios
+            phoneItem?.isEnabled = false
+            phoneItem?.isHidden = false
             let activeMember = Membership.allowsSnapshot(account)
-            let plan = activeMember ? L("会员 · 无限次", "Member · Unlimited") : L("免费 · 今天还剩 \(account.todayRemaining ?? max(0, LocalUsageLedger.dailyLimit - account.todayUsed)) 次", "Free · \(account.todayRemaining ?? max(0, LocalUsageLedger.dailyLimit - account.todayUsed)) left today")
-            accountItem?.title = "\(account.email) · \(plan)"
             upgrade?.isHidden = activeMember
             manage?.isHidden = !activeMember
             logout?.isHidden = false
             deleteAccount?.isHidden = false
         } else {
             accountItem?.title = L("未登录", "Not signed in")
+            desktopItem?.isHidden = true
+            phoneItem?.isHidden = true
             upgrade?.isHidden = true
             manage?.isHidden = true
             logout?.isHidden = true
