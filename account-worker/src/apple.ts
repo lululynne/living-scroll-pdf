@@ -12,6 +12,8 @@ export const APPLE_ROOT_CA_G3_SHA256 = "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c75
 export const APPLE_ROOT_CA_G3_DER = decodeBase64(APPLE_ROOT_CA_G3_BASE64);
 export const APPLE_INTERMEDIATE_OID = "1.2.840.113635.100.6.2.1";
 export const APPLE_LEAF_OID = "1.2.840.113635.100.6.11.1";
+export const APPLE_JWS_MAX_CHARS = 64 * 1024;
+export const APPLE_CERT_MAX_DER_BYTES = 8 * 1024;
 
 const HASH_BY_OID: Record<string, EcdsaHash> = {
   "1.2.840.10045.4.3.2": "SHA-256",
@@ -61,6 +63,9 @@ export async function verifyAppleSignedPayload(
   jws: string,
   options: AppleVerifyOptions,
 ): Promise<{ payload: Record<string, unknown> }> {
+  if (jws.length === 0 || jws.length > APPLE_JWS_MAX_CHARS) {
+    throw new AppleVerifyError("apple_signature_invalid");
+  }
   const parts = jws.split(".");
   if (parts.length !== 3 || parts.some((part) => part.length === 0)) {
     throw new AppleVerifyError("apple_signature_invalid");
@@ -77,12 +82,16 @@ export async function verifyAppleSignedPayload(
   }
   if (header.alg !== "ES256") throw new AppleVerifyError("apple_signature_invalid");
   const x5c = header.x5c;
-  if (!Array.isArray(x5c) || x5c.length < 2 || x5c.some((item) => typeof item !== "string")) {
+  if (!Array.isArray(x5c) || x5c.length < 2 || x5c.length > 3 || x5c.some((item) => typeof item !== "string" || item.length === 0)) {
     throw new AppleVerifyError("apple_signature_invalid");
   }
   let certs: ParsedCertificate[];
   try {
-    certs = x5c.map((item) => parseCertificate(decodeBase64(item)));
+    const ders = x5c.map((item) => decodeBase64(item));
+    if (ders.some((der) => der.byteLength < 1 || der.byteLength > APPLE_CERT_MAX_DER_BYTES)) {
+      throw new AppleVerifyError("apple_signature_invalid");
+    }
+    certs = ders.map((der) => parseCertificate(der));
     await verifyChain(certs, options.rootDer, options.now);
   } catch (error) {
     if (error instanceof AppleVerifyError) throw error;

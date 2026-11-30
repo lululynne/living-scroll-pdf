@@ -408,6 +408,16 @@ final class LocalUsageLedger {
 
     var remaining: Int { max(0, Self.dailyLimit - used) }
 
+    /// What the menu should show without writing the ledger. After Shanghai
+    /// midnight the allowance is full again; a clock that moved backwards
+    /// keeps the stored remainder.
+    func freeCapturesRemaining(now: Date = Date()) -> Int {
+        if let lastSeenAt, now < lastSeenAt { return remaining }
+        let day = Self.serverDay(for: now)
+        if serverDay.isEmpty || day <= serverDay { return remaining }
+        return Self.dailyLimit
+    }
+
     func canStartCapture(isMember: Bool, now: Date = Date()) -> Bool {
         resetIfDayChanged(now: now)
         return isMember || used < Self.dailyLimit
@@ -596,6 +606,10 @@ final class AccountManager {
     }
 
     var account: AccountSnapshot? { session?.account }
+
+    func freeCapturesRemaining(now: Date? = nil) -> Int {
+        ledger.freeCapturesRemaining(now: now ?? clock())
+    }
 
     func load() {
         session = store.load()

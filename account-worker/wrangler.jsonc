@@ -15,6 +15,10 @@
     "AUTH_REQUEST_LIMIT": "5",
     "AUTH_REQUEST_WINDOW_SECONDS": "900",
     "APPLE_BUNDLE_ID": "io.github.lululynne.livingscrollpdf.ios",
+    // Sandbox stays. App Review buys inside the production app, and those
+    // purchases are Sandbox transactions posted to this live worker. Dropping
+    // Sandbox would fail review. Only this bundle's sandbox testers and
+    // TestFlight testers can produce those transactions.
     "APPLE_ENVIRONMENTS": "Sandbox,Production"
   },
   "d1_databases": [

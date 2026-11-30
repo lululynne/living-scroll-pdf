@@ -218,7 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let logout = menu.items.first { $0.tag == 7104 }
         let deleteAccount = menu.items.first { $0.tag == 7105 }
         if let account = AccountManager.shared.account {
-            let lines = AccountStatusCopy.lines(for: account)
+            let lines = AccountStatusCopy.lines(for: account, freeCapturesRemaining: AccountManager.shared.freeCapturesRemaining())
             accountItem?.title = L("账户：\(account.email)", "Account: \(account.email)")
             accountItem?.isEnabled = false
             desktopItem?.title = lines.desktop

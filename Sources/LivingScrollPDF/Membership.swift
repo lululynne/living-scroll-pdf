@@ -46,21 +46,26 @@ struct AccountPlatforms: Codable, Equatable {
 }
 
 enum AccountStatusCopy {
-    static func lines(for snapshot: AccountSnapshot, now: Date = Date()) -> (desktop: String, ios: String) {
-        (desktop: desktopLine(snapshot, now: now),
+    static func lines(for snapshot: AccountSnapshot, now: Date = Date(), freeCapturesRemaining: Int? = nil) -> (desktop: String, ios: String) {
+        (desktop: desktopLine(snapshot, now: now, freeCapturesRemaining: freeCapturesRemaining),
          ios: phoneLine(snapshot.platforms.ios, now: now))
     }
 
     /// Menu and the account window both read this. Free desktop users keep the
     /// remaining daily captures visible; an active desktop membership does not.
-    private static func desktopLine(_ snapshot: AccountSnapshot, now: Date) -> String {
-        let membership = snapshot.platforms.desktop
-        if membership.plan == "member", let until = membership.memberUntil, until > now {
+    /// The menu passes a ledger projection so a new Shanghai day does not keep
+    /// showing yesterday's snapshot count. The account window leaves it nil.
+    private static func desktopLine(_ snapshot: AccountSnapshot, now: Date, freeCapturesRemaining: Int?) -> String {
+        switch Membership.desktopAccess(snapshot, now: now) {
+        case .member(let until):
             let day = shanghaiDay(until)
             return L("电脑版：会员（到 \(day)）", "Mac: Member (until \(day))")
+        case .offlineGrace:
+            return L("电脑版：会员（离线核对中）", "Mac: Member (offline check)")
+        case .free:
+            let remaining = max(0, freeCapturesRemaining ?? desktopRemaining(snapshot))
+            return L("电脑版：免费 · 今天还剩 \(remaining) 次", "Mac: Free · \(remaining) left today")
         }
-        let remaining = desktopRemaining(snapshot)
-        return L("电脑版：免费 · 今天还剩 \(remaining) 次", "Mac: Free · \(remaining) left today")
     }
 
     private static func desktopRemaining(_ snapshot: AccountSnapshot) -> Int {
@@ -249,16 +254,34 @@ enum Membership {
         }
     }
 
+    enum DesktopAccess: Equatable {
+        case member(until: Date)
+        case offlineGrace
+        case free
+    }
+
+    /// Account-line copy and feature gating share this decision. A desktop
+    /// membership whose paid period has ended still counts for seven days
+    /// after the last successful server check.
+    static func desktopAccess(_ snapshot: AccountSnapshot?, now: Date = Date()) -> DesktopAccess {
+        guard let desktop = snapshot?.platforms.desktop, desktop.plan == "member" else { return .free }
+        if let until = desktop.memberUntil, until > now { return .member(until: until) }
+        if let verified = snapshot?.membershipVerifiedAt, now < verified.addingTimeInterval(offlineGrace) {
+            return .offlineGrace
+        }
+        return .free
+    }
+
     static func isActiveMember(_ snapshot: AccountSnapshot?, now: Date = Date()) -> Bool {
         guard let desktop = snapshot?.platforms.desktop, desktop.plan == "member", let until = desktop.memberUntil else { return false }
         return until > now
     }
 
     static func allowsSnapshot(_ snapshot: AccountSnapshot?, now: Date = Date()) -> Bool {
-        guard let snapshot, snapshot.platforms.desktop.plan == "member" else { return false }
-        if let until = snapshot.platforms.desktop.memberUntil, until > now { return true }
-        if let verified = snapshot.membershipVerifiedAt, now < verified.addingTimeInterval(offlineGrace) { return true }
-        return false
+        switch desktopAccess(snapshot, now: now) {
+        case .member, .offlineGrace: return true
+        case .free: return false
+        }
     }
 
     struct Required: LocalizedError {

@@ -35,6 +35,7 @@ import {
 
 const FREE_DAILY_LIMIT = 5;
 const APPLE_BODY_LIMIT_BYTES = 1024 * 1024;
+const MAX_APPLE_DATE_MILLIS = 8_640_000_000_000_000;
 const APPLE_IOS_MEMBER_PRODUCTS = new Set([
   "io.github.lululynne.livingscrollpdf.ios.member.monthly",
   "io.github.lululynne.livingscrollpdf.ios.member.yearly",
@@ -839,12 +840,14 @@ function sqlBool(value: number | boolean | string | null | undefined): boolean |
 }
 
 function millisValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
-  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+  let milliseconds: number | null = null;
+  if (typeof value === "number" && Number.isFinite(value) && Number.isInteger(value)) milliseconds = value;
+  else if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
     const parsed = Number(value.trim());
-    return Number.isSafeInteger(parsed) ? parsed : null;
+    milliseconds = Number.isSafeInteger(parsed) ? parsed : null;
   }
-  return null;
+  if (milliseconds === null || milliseconds <= 0 || milliseconds > MAX_APPLE_DATE_MILLIS) return null;
+  return milliseconds;
 }
 
 function isoFromMillis(milliseconds: number): string {
@@ -870,7 +873,24 @@ function appleWillRenew(autoRenewStatus: unknown, subtype: string): number | nul
   return null;
 }
 
+function appleEnvironment(...records: Array<Record<string, unknown> | undefined>): string | null {
+  for (const record of records) {
+    const value = stringValue(record?.environment).trim();
+    if (value) return value;
+  }
+  return null;
+}
+
+async function noteAppleSandbox(db: D1Database, eventId: string, environment: string | null, detail: string, now: number): Promise<void> {
+  if (environment !== "Sandbox") return;
+  await logWebhook(db, eventId, "apple_sandbox_transaction", detail, now);
+}
+
 function appleVerifyOptions(env: Env, now: number, services: WorkerServices, requireIdentity: boolean): AppleVerifyOptions {
+  // Sandbox stays in the live allow-list. App Review runs the production app,
+  // and those purchases are Sandbox transactions posted to this worker.
+  // Rejecting Sandbox here would fail review. Only this bundle's sandbox
+  // testers and TestFlight testers can create those transactions.
   return {
     rootDer: services.appleRootDer ?? APPLE_ROOT_CA_G3_DER,
     now,
@@ -980,14 +1000,15 @@ async function saveIosEntitlement(
   original: string,
   eventAt: number,
   eventID: string,
+  environment: string | null,
   now: number,
 ): Promise<void> {
   try {
     await db.prepare(
       `INSERT INTO entitlements (
          account_id, platform, source, plan, member_until, will_renew,
-         original_transaction_id, event_at, event_id, updated_at
-       ) VALUES (?, 'ios', 'apple', ?, ?, ?, ?, ?, ?, ?)
+         original_transaction_id, event_at, event_id, environment, updated_at
+       ) VALUES (?, 'ios', 'apple', ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(account_id, platform) DO UPDATE SET
          source = excluded.source,
          plan = excluded.plan,
@@ -996,11 +1017,12 @@ async function saveIosEntitlement(
          original_transaction_id = excluded.original_transaction_id,
          event_at = excluded.event_at,
          event_id = excluded.event_id,
+         environment = COALESCE(excluded.environment, entitlements.environment),
          updated_at = excluded.updated_at
        WHERE entitlements.event_at IS NULL
           OR entitlements.event_at < excluded.event_at
           OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
-    ).bind(accountId, plan, memberUntil, willRenew, original, eventAt, eventID, now).run();
+    ).bind(accountId, plan, memberUntil, willRenew, original, eventAt, eventID, environment, now).run();
   } catch (error) {
     if (isIosOriginalConflict(error)) throw new IosOriginalOwnedError();
     throw error;
@@ -1014,27 +1036,31 @@ async function touchIosRenewal(
   original: string,
   eventAt: number,
   eventID: string,
+  environment: string | null,
   now: number,
 ): Promise<void> {
   try {
     const updated = await db.prepare(
       `UPDATE entitlements
-          SET will_renew = ?, source = 'apple', original_transaction_id = ?,
-              event_at = ?, event_id = ?, updated_at = ?
+          SET will_renew = ?, renewal_event_at = ?, renewal_event_id = ?
         WHERE account_id = ? AND platform = 'ios'
-          AND (event_at IS NULL OR event_at < ?
-               OR (event_at = ? AND COALESCE(event_id, '') < ?))`,
-    ).bind(willRenew, original, eventAt, eventID, now, accountId, eventAt, eventAt, eventID).run();
+          AND (renewal_event_at IS NULL OR renewal_event_at < ?
+               OR (renewal_event_at = ? AND COALESCE(renewal_event_id, '') < ?))`,
+    ).bind(willRenew, eventAt, eventID, accountId, eventAt, eventAt, eventID).run();
     if ((updated.meta.changes ?? 0) === 1) return;
     const existing = await db.prepare("SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios'")
       .bind(accountId).first<{ account_id: string }>();
     if (existing) return;
+    // No membership row yet. Keep event_at NULL so a later SUBSCRIBED or
+    // DID_RENEW, even one signed earlier, can still write the high-water.
+    await logWebhook(db, eventID, "apple_renewal_status_pending", JSON.stringify({ original, will_renew: willRenew }), now);
     await db.prepare(
       `INSERT INTO entitlements (
          account_id, platform, source, plan, member_until, will_renew,
-         original_transaction_id, event_at, event_id, updated_at
-       ) VALUES (?, 'ios', 'apple', 'free', NULL, ?, ?, ?, ?, ?)`,
-    ).bind(accountId, willRenew, original, eventAt, eventID, now).run();
+         original_transaction_id, event_at, event_id, environment,
+         renewal_event_at, renewal_event_id, updated_at
+       ) VALUES (?, 'ios', 'apple', 'free', NULL, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+    ).bind(accountId, willRenew, original, environment, eventAt, eventID, now).run();
   } catch (error) {
     if (isIosOriginalConflict(error)) throw new IosOriginalOwnedError();
     throw error;
@@ -1084,21 +1110,30 @@ async function appleTransaction(
     await logWebhook(env.DB, transactionId, "apple_deleted_transaction", JSON.stringify({ original }), now);
     return currentMe(env.DB, session.account, now, origin);
   }
+  const environment = appleEnvironment(payload);
   const ownerId = await iosOwnerId(env.DB, original);
   if (ownerId && ownerId !== session.account.id) return json({ error: "apple_transaction_owned" }, 409, origin);
   const appAccountToken = stringValue(payload.appAccountToken).trim();
-  if (appAccountToken) {
+  const boundToCurrent = ownerId === session.account.id;
+  if (!appAccountToken) {
+    if (!boundToCurrent) {
+      await logWebhook(env.DB, transactionId, "apple_account_token_missing", JSON.stringify({ original }), now);
+      return currentMe(env.DB, session.account, now, origin);
+    }
+  } else {
     const tokenAccount = await accountByAppleToken(env.DB, appAccountToken);
-    if (!tokenAccount) {
+    if (tokenAccount && tokenAccount.id !== session.account.id) {
+      return json({ error: "apple_transaction_owned" }, 409, origin);
+    }
+    if (!tokenAccount && !boundToCurrent) {
       await logWebhook(env.DB, transactionId, "apple_account_token_not_found", JSON.stringify({ appAccountToken, original }), now);
       return currentMe(env.DB, session.account, now, origin);
     }
-    if (tokenAccount.id !== session.account.id) return json({ error: "apple_transaction_owned" }, 409, origin);
   }
   const revocation = millisValue(payload.revocationDate);
   try {
     if (revocation !== null) {
-      await saveIosEntitlement(env.DB, session.account.id, "free", isoFromMillis(now * 1000), 0, original, signedDate, transactionId, now);
+      await saveIosEntitlement(env.DB, session.account.id, "free", isoFromMillis(now * 1000), 0, original, signedDate, transactionId, environment, now);
     } else {
       const expires = millisValue(payload.expiresDate);
       if (expires === null) {
@@ -1107,7 +1142,7 @@ async function appleTransaction(
         const member = Math.floor(expires / 1000) > now;
         await saveIosEntitlement(
           env.DB, session.account.id, member ? "member" : "free", isoFromMillis(expires), member ? 1 : 0,
-          original, signedDate, transactionId, now,
+          original, signedDate, transactionId, environment, now,
         );
       }
     }
@@ -1115,6 +1150,7 @@ async function appleTransaction(
     if (error instanceof IosOriginalOwnedError) return json({ error: "apple_transaction_owned" }, 409, origin);
     throw error;
   }
+  await noteAppleSandbox(env.DB, transactionId, environment, JSON.stringify({ original }), now);
   return currentMe(env.DB, session.account, now, origin);
 }
 
@@ -1173,9 +1209,13 @@ async function appleNotification(
     await recordAppleNotification(env.DB, notificationUUID, notificationType, signedDate, now);
     return json({ ok: true }, 200, origin);
   }
+  const environment = appleEnvironment(transaction, renewal);
   const account = await resolveAppleNotificationAccount(env.DB, original, stringValue(transaction.appAccountToken), notificationUUID, now);
   try {
-    if (account) await applyAppleNotification(env.DB, account.id, notificationType, subtype, transaction, renewal, original, signedDate, notificationUUID, now);
+    if (account) {
+      await applyAppleNotification(env.DB, account.id, notificationType, subtype, transaction, renewal, original, signedDate, notificationUUID, environment, now);
+      await noteAppleSandbox(env.DB, notificationUUID, environment, JSON.stringify({ original, notificationType }), now);
+    }
   } catch (error) {
     if (!(error instanceof IosOriginalOwnedError)) throw error;
     await logWebhook(env.DB, notificationUUID, "apple_transaction_owned", JSON.stringify({ original }), now);
@@ -1207,13 +1247,15 @@ async function resolveAppleNotificationAccount(
     }
     if (owner) return owner;
   }
-  if (token && !tokenAccount) {
+  if (!token) {
+    await logWebhook(db, eventID, "apple_account_token_missing", JSON.stringify({ original }), now);
+    return null;
+  }
+  if (!tokenAccount) {
     await logWebhook(db, eventID, "apple_account_token_not_found", JSON.stringify({ appAccountToken: token, original }), now);
     return null;
   }
-  if (tokenAccount) return tokenAccount;
-  await logWebhook(db, eventID, "apple_account_not_found", JSON.stringify({ original }), now);
-  return null;
+  return tokenAccount;
 }
 
 async function applyAppleNotification(
@@ -1226,6 +1268,7 @@ async function applyAppleNotification(
   original: string,
   signedDate: number,
   notificationUUID: string,
+  environment: string | null,
   now: number,
 ): Promise<void> {
   const renew = appleWillRenew(renewal.autoRenewStatus, subtype);
@@ -1236,7 +1279,7 @@ async function applyAppleNotification(
       return;
     }
     const member = Math.floor(expires / 1000) > now;
-    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(expires), renew ?? 1, original, signedDate, notificationUUID, now);
+    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(expires), renew ?? 1, original, signedDate, notificationUUID, environment, now);
     return;
   }
   if (notificationType === "DID_CHANGE_RENEWAL_STATUS") {
@@ -1244,12 +1287,12 @@ async function applyAppleNotification(
       await logWebhook(db, notificationUUID, "apple_renewal_status_missing", JSON.stringify({ original }), now);
       return;
     }
-    await touchIosRenewal(db, accountId, renew, original, signedDate, notificationUUID, now);
+    await touchIosRenewal(db, accountId, renew, original, signedDate, notificationUUID, environment, now);
     return;
   }
   if (notificationType === "EXPIRED" || notificationType === "GRACE_PERIOD_EXPIRED") {
     const expires = millisValue(transaction.expiresDate);
-    await saveIosEntitlement(db, accountId, "free", expires === null ? isoFromMillis(now * 1000) : isoFromMillis(expires), 0, original, signedDate, notificationUUID, now);
+    await saveIosEntitlement(db, accountId, "free", expires === null ? isoFromMillis(now * 1000) : isoFromMillis(expires), 0, original, signedDate, notificationUUID, environment, now);
     return;
   }
   if (notificationType === "DID_FAIL_TO_RENEW") {
@@ -1257,16 +1300,16 @@ async function applyAppleNotification(
     const grace = millisValue(renewal.gracePeriodExpiresDate);
     const until = grace !== null && (expires === null || grace > expires) ? grace : expires;
     if (until === null) {
-      if (renew !== null) await touchIosRenewal(db, accountId, renew, original, signedDate, notificationUUID, now);
+      if (renew !== null) await touchIosRenewal(db, accountId, renew, original, signedDate, notificationUUID, environment, now);
       else await logWebhook(db, notificationUUID, "apple_missing_expires", JSON.stringify({ notificationType, original }), now);
       return;
     }
     const member = Math.floor(until / 1000) > now;
-    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(until), renew, original, signedDate, notificationUUID, now);
+    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(until), renew, original, signedDate, notificationUUID, environment, now);
     return;
   }
   if (notificationType === "REFUND" || notificationType === "REVOKE") {
-    await saveIosEntitlement(db, accountId, "free", isoFromMillis(now * 1000), 0, original, signedDate, notificationUUID, now);
+    await saveIosEntitlement(db, accountId, "free", isoFromMillis(now * 1000), 0, original, signedDate, notificationUUID, environment, now);
     return;
   }
   await logWebhook(db, notificationUUID, "apple_notification_ignored", JSON.stringify({ notificationType, original }), now);

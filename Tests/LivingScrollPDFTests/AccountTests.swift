@@ -215,6 +215,54 @@ final class AccountTests: XCTestCase {
         XCTAssertEqual(lines.ios, L("手机版：普通", "iPhone: Standard"))
     }
 
+    func testDesktopOfflineGraceCopyUsesTheSameDecisionAsFeatureAccess() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let verified = now.addingTimeInterval(-Membership.offlineGrace + 1)
+        let grace = account(plan: "member", until: now.addingTimeInterval(-10), verified: verified)
+        XCTAssertEqual(Membership.desktopAccess(grace, now: now), .offlineGrace)
+        XCTAssertTrue(Membership.allowsSnapshot(grace, now: now))
+        XCTAssertFalse(Membership.isActiveMember(grace, now: now))
+        XCTAssertEqual(AccountStatusCopy.lines(for: grace, now: now).desktop,
+                       L("电脑版：会员（离线核对中）", "Mac: Member (offline check)"))
+        let boundary = verified.addingTimeInterval(Membership.offlineGrace)
+        XCTAssertEqual(Membership.desktopAccess(grace, now: boundary), .free)
+        XCTAssertFalse(Membership.allowsSnapshot(grace, now: boundary))
+        XCTAssertEqual(AccountStatusCopy.lines(for: grace, now: boundary).desktop,
+                       L("电脑版：免费 · 今天还剩 5 次", "Mac: Free · 5 left today"))
+    }
+
+    func testMenuFreeRemainingFollowsLocalLedgerAcrossShanghaiMidnight() {
+        let evening = accountTestDate("2026-11-25T23:30:00+08:00")
+        let morning = accountTestDate("2026-11-26T00:05:00+08:00")
+        let ledger = LocalUsageLedger(namespace: "test.menu-midnight", store: MemoryUsageLedgerStore(), now: evening)
+        for index in 0..<5 { ledger.recordSuccess(captureID: "night-\(index)", now: evening) }
+        XCTAssertEqual(ledger.remaining, 0)
+        XCTAssertEqual(ledger.freeCapturesRemaining(now: morning), 5)
+        XCTAssertEqual(ledger.used, 5)
+        XCTAssertEqual(ledger.serverDay, "2026-11-25")
+
+        let snapshot = account(used: 5, remaining: 0)
+        let rolled = AccountStatusCopy.lines(for: snapshot, now: morning, freeCapturesRemaining: ledger.freeCapturesRemaining(now: morning))
+        XCTAssertEqual(rolled.desktop, L("电脑版：免费 · 今天还剩 5 次", "Mac: Free · 5 left today"))
+        XCTAssertEqual(AccountStatusCopy.lines(for: snapshot, now: morning).desktop,
+                       L("电脑版：免费 · 今天还剩 0 次", "Mac: Free · 0 left today"))
+
+        ledger.recordSuccess(captureID: "morning-1", now: morning)
+        XCTAssertEqual(ledger.serverDay, "2026-11-26")
+        XCTAssertEqual(ledger.used, 1)
+        XCTAssertEqual(ledger.freeCapturesRemaining(now: morning), 4)
+        XCTAssertEqual(AccountStatusCopy.lines(for: snapshot, now: morning, freeCapturesRemaining: ledger.freeCapturesRemaining(now: morning)).desktop,
+                       L("电脑版：免费 · 今天还剩 4 次", "Mac: Free · 4 left today"))
+
+        let sameDay = LocalUsageLedger(namespace: "test.menu-same-day", store: MemoryUsageLedgerStore(), now: evening)
+        sameDay.recordSuccess(captureID: "day-1", now: evening)
+        sameDay.recordSuccess(captureID: "day-2", now: evening)
+        let stale = account(used: 0, remaining: 5)
+        XCTAssertEqual(AccountStatusCopy.lines(for: stale, now: evening, freeCapturesRemaining: sameDay.freeCapturesRemaining(now: evening)).desktop,
+                       L("电脑版：免费 · 今天还剩 3 次", "Mac: Free · 3 left today"))
+        XCTAssertEqual(sameDay.used, 2)
+    }
+
     func testFreeDesktopStatusShowsCapturesRemainingToday() {
         let free = AccountSnapshot(
             accountID: "acct", email: "person@example.com", plan: "free",

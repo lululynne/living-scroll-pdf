@@ -7,6 +7,8 @@ import { hashSecret } from "../src/crypto.ts";
 import { FakeEmailSender } from "../src/email.ts";
 import { FakePaddleClient, FetchPaddleClient } from "../src/paddle.ts";
 import {
+  APPLE_CERT_MAX_DER_BYTES,
+  APPLE_JWS_MAX_CHARS,
   APPLE_ROOT_CA_G3_DER,
   APPLE_ROOT_CA_G3_SHA256,
   certificateSignedBy,
@@ -555,6 +557,19 @@ describe("apple purchases and separate platform membership", () => {
     expect(db.prepare("SELECT source, plan, member_until, event_at FROM entitlements WHERE account_id = 'acct-free'").get()).toEqual({
       source: null, plan: "free", member_until: null, event_at: null,
     });
+    db.exec(migrations[3]);
+    const afterRenewalColumns = db.prepare(
+      `SELECT id, email, plan, member_until, membership_verified_at, membership_event_at, membership_event_id,
+              paddle_customer_id, created_at, updated_at
+         FROM accounts ORDER BY id`,
+    ).all();
+    expect(afterRenewalColumns).toEqual(before);
+    expect(db.prepare("PRAGMA table_info(entitlements)").all().map((column) => column.name)).toEqual(
+      expect.arrayContaining(["environment", "renewal_event_at", "renewal_event_id"]),
+    );
+    expect(db.prepare("SELECT environment, renewal_event_at, renewal_event_id FROM entitlements WHERE account_id = 'acct-member'").get()).toEqual({
+      environment: null, renewal_event_at: null, renewal_event_id: null,
+    });
   });
 
   it("adds platforms to /me and keeps the desktop projection on the old fields", async () => {
@@ -926,5 +941,203 @@ describe("apple purchases and separate platform membership", () => {
     expect(actualNotification.status).toBe(413);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM apple_notifications").first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE platform = 'ios' AND account_id = (SELECT id FROM accounts WHERE email = 'ios-body@example.com')").first().count).toBe(0);
+  });
+
+  it("does not grant when the original is unbound and the JWS has no appAccountToken", async () => {
+    const token = await login("ios-no-token@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-no-token@example.com'").first();
+    const payload = transactionPayload(account.id, { originalTransactionId: "orig_no_token", transactionId: "tx_no_token" });
+    delete payload.appAccountToken;
+    const response = await postTransaction(token, signJws(payload, testChain));
+    expect(response.status).toBe(200);
+    expect((await body(response)).platforms.ios.plan).toBe("free");
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_no_token'").first().count).toBe(0);
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'tx_no_token' AND kind = 'apple_account_token_missing'").first().kind)
+      .toBe("apple_account_token_missing");
+  });
+
+  it("refreshes a bound original when the token is missing or unknown, and still rejects another account's token", async () => {
+    const token = await login("ios-refresh@example.com");
+    const other = await login("ios-refresh-other@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-refresh@example.com'").first();
+    const stranger = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-refresh-other@example.com'").first();
+    const original = "orig_refresh";
+    const first = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: original,
+      expiresDate: (now + 10 * 86400) * 1000,
+      signedDate: now * 1000,
+      transactionId: "tx_refresh_1",
+    }), testChain)));
+    expect(first.platforms.ios.plan).toBe("member");
+    expect(first.platforms.ios).not.toHaveProperty("environment");
+    const until = Date.parse(first.platforms.ios.member_until);
+    expect(env.DB.prepare("SELECT environment FROM entitlements WHERE original_transaction_id = ?").bind(original).first().environment).toBe("Sandbox");
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'tx_refresh_1' AND kind = 'apple_sandbox_transaction'").first().kind)
+      .toBe("apple_sandbox_transaction");
+
+    const missing = transactionPayload(account.id, {
+      originalTransactionId: original,
+      expiresDate: (now + 40 * 86400) * 1000,
+      signedDate: (now + 20) * 1000,
+      transactionId: "tx_refresh_missing",
+    });
+    delete missing.appAccountToken;
+    const refreshed = await body(await postTransaction(token, signJws(missing, testChain)));
+    expect(Date.parse(refreshed.platforms.ios.member_until)).toBeGreaterThan(until);
+
+    const unknown = await body(await postTransaction(token, signJws(transactionPayload("99999999-9999-4999-8999-999999999999", {
+      originalTransactionId: original,
+      expiresDate: (now + 80 * 86400) * 1000,
+      signedDate: (now + 30) * 1000,
+      transactionId: "tx_refresh_unknown",
+    }), testChain)));
+    expect(Date.parse(unknown.platforms.ios.member_until)).toBeGreaterThan(Date.parse(refreshed.platforms.ios.member_until));
+
+    const foreignToken = await postTransaction(token, signJws(transactionPayload(stranger.id, {
+      originalTransactionId: original,
+      signedDate: (now + 40) * 1000,
+      transactionId: "tx_refresh_foreign_token",
+    }), testChain));
+    expect(foreignToken.status).toBe(409);
+    expect(await body(foreignToken)).toEqual({ error: "apple_transaction_owned" });
+    expect(other).toBeTruthy();
+  });
+
+  it("stores Production without a sandbox mark and keeps environment off /me", async () => {
+    const token = await login("ios-prod@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-prod@example.com'").first();
+    const me = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: "orig_prod",
+      environment: "Production",
+      transactionId: "tx_prod",
+    }), testChain)));
+    expect(me.platforms.ios.plan).toBe("member");
+    expect(me.platforms.ios).not.toHaveProperty("environment");
+    expect(me.platforms.desktop).not.toHaveProperty("environment");
+    expect(env.DB.prepare("SELECT environment FROM entitlements WHERE original_transaction_id = 'orig_prod'").first().environment).toBe("Production");
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM webhook_logs WHERE event_id = 'tx_prod' AND kind = 'apple_sandbox_transaction'").first().count).toBe(0);
+  });
+
+  it("logs and skips a notification that has no token and an unbound original", async () => {
+    const payload = transactionPayload("11111111-1111-4111-8111-111111111111", { originalTransactionId: "orig_note_no_token" });
+    delete payload.appAccountToken;
+    const response = await postNotification(signedNotification("SUBSCRIBED", payload, renewalPayload("orig_note_no_token", 1), {
+      notificationUUID: "note-no-token",
+    }));
+    expect(response.status).toBe(200);
+    expect(await body(response)).toEqual({ ok: true });
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-no-token' AND kind = 'apple_account_token_missing'").first().kind)
+      .toBe("apple_account_token_missing");
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_note_no_token'").first().count).toBe(0);
+  });
+
+  it("lets an earlier SUBSCRIBED become member after DID_CHANGE_RENEWAL_STATUS arrived first", async () => {
+    const token = await login("ios-renewal-first@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-renewal-first@example.com'").first();
+    const original = "orig_renewal_first";
+    const transaction = transactionPayload(account.id, {
+      originalTransactionId: original,
+      expiresDate: (now + 30 * 86400) * 1000,
+      signedDate: now * 1000,
+    });
+    const renewalFirst = await postNotification(signedNotification("DID_CHANGE_RENEWAL_STATUS", transaction, renewalPayload(original, 0), {
+      notificationUUID: "note-renewal-first",
+      subtype: "AUTO_RENEW_DISABLED",
+      signedDate: (now + 50) * 1000,
+    }));
+    expect(renewalFirst.status).toBe(200);
+    expect(env.DB.prepare(
+      "SELECT plan, event_at, event_id, will_renew, renewal_event_at, renewal_event_id, environment FROM entitlements WHERE original_transaction_id = ?",
+    ).bind(original).first()).toEqual({
+      plan: "free",
+      event_at: null,
+      event_id: null,
+      will_renew: 0,
+      renewal_event_at: (now + 50) * 1000,
+      renewal_event_id: "note-renewal-first",
+      environment: "Sandbox",
+    });
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-renewal-first' AND kind = 'apple_renewal_status_pending'").first().kind)
+      .toBe("apple_renewal_status_pending");
+
+    const subscribed = await postNotification(signedNotification("SUBSCRIBED", transaction, renewalPayload(original, 1), {
+      notificationUUID: "note-subscribed-after-renewal",
+      signedDate: now * 1000,
+    }));
+    expect(subscribed.status).toBe(200);
+    const row = env.DB.prepare(
+      "SELECT plan, event_at, event_id, renewal_event_at, renewal_event_id, environment FROM entitlements WHERE original_transaction_id = ?",
+    ).bind(original).first();
+    expect(row).toMatchObject({
+      plan: "member",
+      event_at: now * 1000,
+      event_id: "note-subscribed-after-renewal",
+      renewal_event_at: (now + 50) * 1000,
+      renewal_event_id: "note-renewal-first",
+      environment: "Sandbox",
+    });
+    const me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("member");
+    expect(me.platforms.ios).not.toHaveProperty("environment");
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-subscribed-after-renewal' AND kind = 'apple_sandbox_transaction'").first().kind)
+      .toBe("apple_sandbox_transaction");
+  });
+
+  it("rejects an overlong JWS, a fourth certificate, and a certificate larger than 8 KB", async () => {
+    const payload = transactionPayload("11111111-1111-4111-8111-111111111111", { originalTransactionId: "orig_limits" });
+    await expect(verifyAppleSignedPayload("a".repeat(APPLE_JWS_MAX_CHARS + 1), verifyOptions()))
+      .rejects.toMatchObject({ code: "apple_signature_invalid" });
+    const four = [
+      testChain.leafCert.toString("base64"),
+      testChain.intermediateCert.toString("base64"),
+      testChain.rootCert.toString("base64"),
+      testChain.rootCert.toString("base64"),
+    ];
+    await expect(verifyAppleSignedPayload(signJws(payload, testChain, { x5c: four }), verifyOptions()))
+      .rejects.toMatchObject({ code: "apple_signature_invalid" });
+    const fat = Buffer.alloc(APPLE_CERT_MAX_DER_BYTES + 1, 1).toString("base64");
+    await expect(verifyAppleSignedPayload(signJws(payload, testChain, {
+      x5c: [testChain.leafCert.toString("base64"), fat],
+    }), verifyOptions())).rejects.toMatchObject({ code: "apple_signature_invalid" });
+    const rooted = signJws(payload, testChain, { includeRoot: true });
+    await expect(verifyAppleSignedPayload(rooted, verifyOptions())).resolves.toMatchObject({
+      payload: { originalTransactionId: "orig_limits" },
+    });
+    expect(rooted.length).toBeLessThanOrEqual(APPLE_JWS_MAX_CHARS);
+  });
+
+  it("treats an out-of-range expiresDate as missing and does not return 500", async () => {
+    const token = await login("ios-date@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-date@example.com'").first();
+    const extremes = [8_640_000_000_000_001, 0, -1, "99999999999999999999", 8.5];
+    for (const [index, expiresDate] of extremes.entries()) {
+      const response = await postTransaction(token, signJws(transactionPayload(account.id, {
+        originalTransactionId: `orig_date_${index}`,
+        transactionId: `tx_date_${index}`,
+        expiresDate,
+      }), testChain));
+      expect(response.status).toBe(200);
+      expect((await body(response)).platforms.ios.plan).toBe("free");
+    }
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE account_id = ? AND platform = 'ios'").bind(account.id).first().count).toBe(0);
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM webhook_logs WHERE kind = 'apple_missing_expires' AND event_id LIKE 'tx_date_%'").first().count).toBe(extremes.length);
+
+    const edge = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: "orig_date_edge",
+      transactionId: "tx_date_edge",
+      expiresDate: 8_640_000_000_000_000,
+    }), testChain)));
+    expect(edge.platforms.ios.plan).toBe("member");
+    expect(edge.platforms.ios.member_until).toBe(new Date(8_640_000_000_000_000).toISOString());
+
+    const note = await postNotification(signedNotification("SUBSCRIBED", transactionPayload(account.id, {
+      originalTransactionId: "orig_date_note",
+      expiresDate: 8_640_000_000_000_001,
+    }), renewalPayload("orig_date_note", 1), { notificationUUID: "note-extreme-expires" }));
+    expect(note.status).toBe(200);
+    expect(await body(note)).toEqual({ ok: true });
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-extreme-expires' AND kind = 'apple_missing_expires'").first().kind)
+      .toBe("apple_missing_expires");
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_date_note'").first().count).toBe(0);
   });
 });
