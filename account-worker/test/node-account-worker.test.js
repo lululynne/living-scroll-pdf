@@ -481,11 +481,13 @@ async function postNotification(jws) {
   return appleCall("/apple/notifications", { method: "POST", body: JSON.stringify({ signedPayload: jws }) });
 }
 
-function postTransaction(token, jws) {
-  return appleCall("/apple/transactions", {
+function postTransaction(token, jws, environment) {
+  const init = {
     method: "POST",
     body: JSON.stringify({ signed_transaction: jws }),
-  }, token);
+  };
+  if (environment) init.headers = { "X-Apple-Environment": environment };
+  return appleCall("/apple/transactions", init, token);
 }
 
 function postAppleRaw(path, body, headers = {}, token) {
@@ -497,6 +499,27 @@ function postAppleRaw(path, body, headers = {}, token) {
   return handleRequest(new Request(`https://api.example.invalid${path}`, init), env, () => now, {
     emailSender, paddleClient: paddle, appleRootDer: testChain.rootDer,
   });
+}
+
+async function withBlindIosRenewalInsert(work) {
+  const originalPrepare = env.DB.prepare;
+  env.DB.prepare = function (sql) {
+    const text = String(sql);
+    const blind = {
+      bind() { return blind; },
+      first() { return null; },
+      run() { return { success: true, meta: { changes: 0 } }; },
+      all() { return { results: [], success: true, meta: { changes: 0 } }; },
+    };
+    if (/^\s*UPDATE\s+entitlements\b/i.test(text) && text.includes("renewal_event_at") && text.includes("environment")) return blind;
+    if (text.includes("SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios' AND environment = ?")) return blind;
+    return originalPrepare.call(env.DB, sql);
+  };
+  try {
+    return await work();
+  } finally {
+    env.DB.prepare = originalPrepare;
+  }
 }
 
 async function withHiddenIosOwnerLookup(work) {
@@ -570,11 +593,23 @@ describe("apple purchases and separate platform membership", () => {
     expect(db.prepare("SELECT environment, renewal_event_at, renewal_event_id FROM entitlements WHERE account_id = 'acct-member'").get()).toEqual({
       environment: null, renewal_event_at: null, renewal_event_id: null,
     });
+    db.exec(migrations[4]);
+    expect(db.prepare(
+      "SELECT source, plan, member_until, will_renew, original_transaction_id, event_at, event_id, environment FROM entitlements WHERE account_id = 'acct-member'",
+    ).get()).toEqual({
+      source: "paddle", plan: "member", member_until: "2027-01-01T00:00:00.000Z", will_renew: null,
+      original_transaction_id: null, event_at: 90, event_id: "evt-old", environment: "",
+    });
+    expect(db.prepare("SELECT plan, member_until FROM accounts WHERE id = 'acct-member'").get()).toEqual({
+      plan: "member", member_until: "2027-01-01T00:00:00.000Z",
+    });
+    expect(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'entitlements'").get().sql)
+      .toContain("PRIMARY KEY (account_id, platform, environment)");
   });
 
   it("adds platforms to /me and keeps the desktop projection on the old fields", async () => {
     const token = await login("platforms@example.com");
-    const me = await body(await call("/me", {}, token));
+    const me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.plan).toBe("free");
     expect(me.member_until).toBeNull();
     expect(me.today_limit).toBe(5);
@@ -652,7 +687,7 @@ describe("apple purchases and separate platform membership", () => {
     expect(missing.platforms.ios.plan).toBe("free");
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_missing_token'").first().count).toBe(0);
 
-    const bound = await body(await postTransaction(token, signJws(transactionPayload(account.id, { originalTransactionId: "orig_bound" }), testChain)));
+    const bound = await body(await postTransaction(token, signJws(transactionPayload(account.id, { originalTransactionId: "orig_bound" }), testChain), "Sandbox"));
     expect(bound.plan).toBe("free");
     expect(bound.today_limit).toBe(5);
     expect(bound.platforms.desktop.plan).toBe("free");
@@ -692,7 +727,7 @@ describe("apple purchases and separate platform membership", () => {
     }));
     expect(duplicate.status).toBe(200);
     expect(await body(duplicate)).toMatchObject({ duplicate: true });
-    let me = await body(await call("/me", {}, token));
+    let me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("member");
     expect(me.platforms.ios.will_renew).toBe(true);
     expect(me.today_limit).toBe(5);
@@ -701,7 +736,7 @@ describe("apple purchases and separate platform membership", () => {
     expect((await postNotification(signedNotification("DID_CHANGE_RENEWAL_STATUS", subscribed, renewalPayload(original, 0), {
       notificationUUID: "note-renewal", subtype: "AUTO_RENEW_DISABLED", signedDate: (now + 20) * 1000,
     }))).status).toBe(200);
-    me = await body(await call("/me", {}, token));
+    me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("member");
     expect(me.platforms.ios.will_renew).toBe(false);
     const until = me.platforms.ios.member_until;
@@ -711,7 +746,7 @@ describe("apple purchases and separate platform membership", () => {
     }), renewalPayload(original, 1), {
       notificationUUID: "note-renew", signedDate: (now + 30) * 1000,
     }))).status).toBe(200);
-    me = await body(await call("/me", {}, token));
+    me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(Date.parse(me.platforms.ios.member_until)).toBeGreaterThan(Date.parse(until));
 
     expect((await postNotification(signedNotification("REFUND", transactionPayload(account.id, {
@@ -719,7 +754,7 @@ describe("apple purchases and separate platform membership", () => {
     }), renewalPayload(original, 1), {
       notificationUUID: "note-old-refund", signedDate: (now + 10) * 1000,
     }))).status).toBe(200);
-    me = await body(await call("/me", {}, token));
+    me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("member");
 
     expect((await postNotification(signedNotification("REFUND", transactionPayload(account.id, {
@@ -727,7 +762,7 @@ describe("apple purchases and separate platform membership", () => {
     }), renewalPayload(original, 1), {
       notificationUUID: "note-refund", signedDate: (now + 40) * 1000,
     }))).status).toBe(200);
-    me = await body(await call("/me", {}, token));
+    me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("free");
     expect(me.platforms.ios.will_renew).toBe(false);
     expect(Date.parse(me.platforms.ios.member_until) / 1000).toBeLessThanOrEqual(now);
@@ -748,7 +783,7 @@ describe("apple purchases and separate platform membership", () => {
     expect((await postNotification(signedNotification("EXPIRED", transactionPayload(account.id, {
       originalTransactionId: original, expiresDate: (now + 10 * 86400) * 1000,
     }), renewalPayload(original, 0), { signedDate: (now + 5) * 1000 }))).status).toBe(200);
-    let me = await body(await call("/me", {}, token));
+    let me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("free");
 
     expect((await postNotification(signedNotification("DID_RENEW", transactionPayload(account.id, {
@@ -759,7 +794,7 @@ describe("apple purchases and separate platform membership", () => {
     }), renewalPayload(original, 1, { gracePeriodExpiresDate: (now + 5 * 86400) * 1000 }), {
       signedDate: (now + 7) * 1000,
     }))).status).toBe(200);
-    me = await body(await call("/me", {}, token));
+    me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("member");
     expect(me.plan).toBe("free");
     expect(me.today_limit).toBe(5);
@@ -793,14 +828,14 @@ describe("apple purchases and separate platform membership", () => {
     const original = "orig_revoke";
     const granted = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
       originalTransactionId: original,
-    }), testChain)));
+    }), testChain), "Sandbox"));
     expect(granted.platforms.ios.plan).toBe("member");
     const revoked = await postTransaction(token, signJws(transactionPayload(account.id, {
       originalTransactionId: original,
       revocationDate: now * 1000,
       signedDate: (now + 15) * 1000,
       transactionId: "tx_revoke",
-    }), testChain));
+    }), testChain), "Sandbox");
     expect(revoked.status).toBe(200);
     const me = await body(revoked);
     expect(me.platforms.ios.plan).toBe("free");
@@ -847,7 +882,7 @@ describe("apple purchases and separate platform membership", () => {
       originalTransactionId: original,
     }), renewalPayload(original, 1), { notificationUUID: "note-inner-fail" }));
     expect(accepted.status).toBe(200);
-    const me = await body(await call("/me", {}, token));
+    const me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("member");
     expect(env.DB.prepare("SELECT notification_uuid FROM apple_notifications WHERE notification_uuid = 'note-inner-fail'").first().notification_uuid).toBe("note-inner-fail");
   });
@@ -904,7 +939,7 @@ describe("apple purchases and separate platform membership", () => {
     const yearly = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
       productId: "io.github.lululynne.livingscrollpdf.ios.member.yearly",
       originalTransactionId: "orig_yearly",
-    }), testChain)));
+    }), testChain), "Sandbox"));
     expect(yearly.platforms.ios.plan).toBe("member");
     expect(yearly.platforms.desktop.plan).toBe("free");
 
@@ -967,7 +1002,7 @@ describe("apple purchases and separate platform membership", () => {
       expiresDate: (now + 10 * 86400) * 1000,
       signedDate: now * 1000,
       transactionId: "tx_refresh_1",
-    }), testChain)));
+    }), testChain), "Sandbox"));
     expect(first.platforms.ios.plan).toBe("member");
     expect(first.platforms.ios).not.toHaveProperty("environment");
     const until = Date.parse(first.platforms.ios.member_until);
@@ -982,7 +1017,7 @@ describe("apple purchases and separate platform membership", () => {
       transactionId: "tx_refresh_missing",
     });
     delete missing.appAccountToken;
-    const refreshed = await body(await postTransaction(token, signJws(missing, testChain)));
+    const refreshed = await body(await postTransaction(token, signJws(missing, testChain), "Sandbox"));
     expect(Date.parse(refreshed.platforms.ios.member_until)).toBeGreaterThan(until);
 
     const unknown = await body(await postTransaction(token, signJws(transactionPayload("99999999-9999-4999-8999-999999999999", {
@@ -990,7 +1025,7 @@ describe("apple purchases and separate platform membership", () => {
       expiresDate: (now + 80 * 86400) * 1000,
       signedDate: (now + 30) * 1000,
       transactionId: "tx_refresh_unknown",
-    }), testChain)));
+    }), testChain), "Sandbox"));
     expect(Date.parse(unknown.platforms.ios.member_until)).toBeGreaterThan(Date.parse(refreshed.platforms.ios.member_until));
 
     const foreignToken = await postTransaction(token, signJws(transactionPayload(stranger.id, {
@@ -1066,18 +1101,22 @@ describe("apple purchases and separate platform membership", () => {
     }));
     expect(subscribed.status).toBe(200);
     const row = env.DB.prepare(
-      "SELECT plan, event_at, event_id, renewal_event_at, renewal_event_id, environment FROM entitlements WHERE original_transaction_id = ?",
+      "SELECT plan, member_until, event_at, event_id, will_renew, renewal_event_at, renewal_event_id, environment FROM entitlements WHERE original_transaction_id = ?",
     ).bind(original).first();
     expect(row).toMatchObject({
       plan: "member",
+      member_until: new Date((now + 30 * 86400) * 1000).toISOString(),
       event_at: now * 1000,
       event_id: "note-subscribed-after-renewal",
+      will_renew: 0,
       renewal_event_at: (now + 50) * 1000,
       renewal_event_id: "note-renewal-first",
       environment: "Sandbox",
     });
-    const me = await body(await call("/me", {}, token));
+    const me = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
     expect(me.platforms.ios.plan).toBe("member");
+    expect(me.platforms.ios.will_renew).toBe(false);
+    expect(me.platforms.ios.member_until).toBe(new Date((now + 30 * 86400) * 1000).toISOString());
     expect(me.platforms.ios).not.toHaveProperty("environment");
     expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-subscribed-after-renewal' AND kind = 'apple_sandbox_transaction'").first().kind)
       .toBe("apple_sandbox_transaction");
@@ -1126,7 +1165,7 @@ describe("apple purchases and separate platform membership", () => {
       originalTransactionId: "orig_date_edge",
       transactionId: "tx_date_edge",
       expiresDate: 8_640_000_000_000_000,
-    }), testChain)));
+    }), testChain), "Sandbox"));
     expect(edge.platforms.ios.plan).toBe("member");
     expect(edge.platforms.ios.member_until).toBe(new Date(8_640_000_000_000_000).toISOString());
 
@@ -1139,5 +1178,180 @@ describe("apple purchases and separate platform membership", () => {
     expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-extreme-expires' AND kind = 'apple_missing_expires'").first().kind)
       .toBe("apple_missing_expires");
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_date_note'").first().count).toBe(0);
+  });
+
+  it("keeps populated 0003 and 0004 rows when the environment primary key is added", () => {
+    const db = new DatabaseSync(":memory:");
+    for (const migration of migrations.slice(0, 4)) db.exec(migration);
+    db.prepare("INSERT INTO accounts (id, email, plan, member_until, created_at, updated_at) VALUES ('acct-desk', 'desk@example.com', 'member', '2027-06-01T00:00:00.000Z', 1, 2)").run();
+    db.prepare("INSERT INTO accounts (id, email, plan, created_at, updated_at) VALUES ('acct-sand', 'sand@example.com', 'free', 3, 4)").run();
+    db.prepare("INSERT INTO accounts (id, email, plan, created_at, updated_at) VALUES ('acct-null', 'null@example.com', 'free', 5, 6)").run();
+    db.prepare("INSERT INTO accounts (id, email, plan, created_at, updated_at) VALUES ('acct-xcode', 'xcode@example.com', 'free', 7, 8)").run();
+    db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, source, plan, member_until, will_renew, original_transaction_id,
+         event_at, event_id, environment, renewal_event_at, renewal_event_id, updated_at
+       ) VALUES ('acct-desk', 'desktop', 'paddle', 'member', '2027-06-01T00:00:00.000Z', 1, NULL, 90, 'evt-desk', NULL, NULL, NULL, 2)`,
+    ).run();
+    db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, source, plan, member_until, will_renew, original_transaction_id,
+         event_at, event_id, environment, renewal_event_at, renewal_event_id, updated_at
+       ) VALUES ('acct-sand', 'ios', 'apple', 'member', '2027-02-01T00:00:00.000Z', 0, 'orig_old_sand', 111, 'evt-sand', 'Sandbox', 222, 'ren-sand', 4)`,
+    ).run();
+    db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, source, plan, member_until, will_renew, original_transaction_id,
+         event_at, event_id, environment, renewal_event_at, renewal_event_id, updated_at
+       ) VALUES ('acct-null', 'ios', 'apple', 'member', '2027-03-01T00:00:00.000Z', 1, 'orig_old_null', 333, 'evt-null', NULL, 444, 'ren-null', 6)`,
+    ).run();
+    db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, source, plan, member_until, will_renew, original_transaction_id,
+         event_at, event_id, environment, renewal_event_at, renewal_event_id, updated_at
+       ) VALUES ('acct-xcode', 'ios', 'apple', 'free', '2027-05-01T00:00:00.000Z', 1, 'orig_old_xcode', 777, 'evt-xcode', 'Xcode', 888, 'ren-xcode', 8)`,
+    ).run();
+    const accountsBefore = db.prepare("SELECT id, plan, member_until FROM accounts ORDER BY id").all();
+    db.exec(migrations[4]);
+    expect(db.prepare("SELECT id, plan, member_until FROM accounts ORDER BY id").all()).toEqual(accountsBefore);
+    expect(db.prepare("SELECT environment, plan, member_until, source, will_renew, event_at, event_id FROM entitlements WHERE account_id = 'acct-desk'").get()).toEqual({
+      environment: "", plan: "member", member_until: "2027-06-01T00:00:00.000Z", source: "paddle",
+      will_renew: 1, event_at: 90, event_id: "evt-desk",
+    });
+    expect(db.prepare("SELECT environment, plan, member_until, will_renew, original_transaction_id, event_at, event_id, renewal_event_at, renewal_event_id FROM entitlements WHERE account_id = 'acct-sand'").get()).toEqual({
+      environment: "Sandbox", plan: "member", member_until: "2027-02-01T00:00:00.000Z", will_renew: 0,
+      original_transaction_id: "orig_old_sand", event_at: 111, event_id: "evt-sand",
+      renewal_event_at: 222, renewal_event_id: "ren-sand",
+    });
+    expect(db.prepare("SELECT environment, plan, member_until, will_renew, original_transaction_id, event_at, renewal_event_at FROM entitlements WHERE account_id = 'acct-null'").get()).toEqual({
+      environment: "Production", plan: "member", member_until: "2027-03-01T00:00:00.000Z", will_renew: 1,
+      original_transaction_id: "orig_old_null", event_at: 333, renewal_event_at: 444,
+    });
+    expect(db.prepare("SELECT environment, plan, member_until, original_transaction_id, renewal_event_id FROM entitlements WHERE account_id = 'acct-xcode'").get()).toEqual({
+      environment: "Sandbox", plan: "free", member_until: "2027-05-01T00:00:00.000Z",
+      original_transaction_id: "orig_old_xcode", renewal_event_id: "ren-xcode",
+    });
+    db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, environment, source, plan, updated_at, original_transaction_id
+       ) VALUES ('acct-sand', 'ios', 'Production', 'apple', 'member', 9, 'orig_old_prod')`,
+    ).run();
+    expect(db.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE account_id = 'acct-sand' AND platform = 'ios'").get().count).toBe(2);
+  });
+
+  it("projects /me from X-Apple-Environment and stores the JWS environment", async () => {
+    const token = await login("ios-view@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-view@example.com'").first();
+    const sand = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: "orig_view_sand",
+      environment: "Sandbox",
+      transactionId: "tx_view_sand",
+      expiresDate: (now + 15 * 86400) * 1000,
+    }), testChain), "Production"));
+    expect(sand.platforms.ios.plan).toBe("free");
+    expect(env.DB.prepare("SELECT environment FROM entitlements WHERE original_transaction_id = 'orig_view_sand'").first().environment).toBe("Sandbox");
+    expect((await body(await call("/me", {}, token))).platforms.ios.plan).toBe("free");
+    const sandboxView = await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token));
+    expect(sandboxView.platforms.ios.plan).toBe("member");
+    expect(sandboxView.platforms.ios.member_until).toBe(new Date((now + 15 * 86400) * 1000).toISOString());
+    expect((await body(await call("/me", { headers: { "X-Apple-Environment": "Xcode" } }, token))).platforms.ios.plan).toBe("member");
+    expect((await body(await call("/me", { headers: { "X-Apple-Environment": "sandbox" } }, token))).platforms.ios.plan).toBe("free");
+
+    const answeredAsSandbox = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: "orig_view_prod",
+      environment: "Production",
+      transactionId: "tx_view_prod",
+      expiresDate: (now + 40 * 86400) * 1000,
+    }), testChain), "Sandbox"));
+    expect(answeredAsSandbox.platforms.ios.member_until).toBe(new Date((now + 15 * 86400) * 1000).toISOString());
+    expect(env.DB.prepare("SELECT environment FROM entitlements WHERE original_transaction_id = 'orig_view_prod'").first().environment).toBe("Production");
+    const productionView = await body(await call("/me", {}, token));
+    expect(productionView.platforms.ios.plan).toBe("member");
+    expect(productionView.platforms.ios.member_until).toBe(new Date((now + 40 * 86400) * 1000).toISOString());
+    expect((await body(await call("/me", { headers: { "X-Apple-Environment": "Sandbox" } }, token))).platforms.ios.member_until)
+      .toBe(new Date((now + 15 * 86400) * 1000).toISOString());
+  });
+
+  it("reports apple_subscription_active when either Apple environment is still a member", async () => {
+    async function purchase(email, rows) {
+      const token = await login(email);
+      const account = env.DB.prepare("SELECT id FROM accounts WHERE email = ?").bind(email).first();
+      for (const row of rows) {
+        expect((await postTransaction(token, signJws(transactionPayload(account.id, row), testChain))).status).toBe(200);
+      }
+      return token;
+    }
+    const both = await purchase("ios-both-live@example.com", [
+      { originalTransactionId: "orig_both_sand", environment: "Sandbox", transactionId: "tx_both_sand" },
+      { originalTransactionId: "orig_both_prod", environment: "Production", transactionId: "tx_both_prod" },
+    ]);
+    expect(await body(await call("/account", { method: "DELETE" }, both))).toEqual({ ok: true, apple_subscription_active: true });
+
+    const sandboxOnly = await purchase("ios-sand-only@example.com", [
+      { originalTransactionId: "orig_sand_only", environment: "Sandbox", transactionId: "tx_sand_only" },
+      { originalTransactionId: "orig_prod_dead", environment: "Production", transactionId: "tx_prod_dead", expiresDate: (now - 86400) * 1000 },
+    ]);
+    expect(await body(await call("/account", { method: "DELETE" }, sandboxOnly))).toEqual({ ok: true, apple_subscription_active: true });
+
+    const productionOnly = await purchase("ios-prod-only@example.com", [
+      { originalTransactionId: "orig_prod_only", environment: "Production", transactionId: "tx_prod_only" },
+      { originalTransactionId: "orig_sand_dead", environment: "Sandbox", transactionId: "tx_sand_dead", expiresDate: (now - 86400) * 1000 },
+    ]);
+    expect(await body(await call("/account", { method: "DELETE" }, productionOnly))).toEqual({ ok: true, apple_subscription_active: true });
+
+    const neither = await purchase("ios-neither-live@example.com", [
+      { originalTransactionId: "orig_sand_gone", environment: "Sandbox", transactionId: "tx_sand_gone", expiresDate: (now - 86400) * 1000 },
+      { originalTransactionId: "orig_prod_gone", environment: "Production", transactionId: "tx_prod_gone", expiresDate: (now - 86400) * 1000 },
+    ]);
+    expect(await body(await call("/account", { method: "DELETE" }, neither))).toEqual({ ok: true, apple_subscription_active: false });
+  });
+
+  it("does not return 500 when another original collides on the ios environment key", async () => {
+    const token = await login("ios-two-original@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-two-original@example.com'").first();
+    expect((await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: "orig_pk_a",
+      transactionId: "tx_pk_a",
+    }), testChain))).status).toBe(200);
+    const second = await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: "orig_pk_b",
+      transactionId: "tx_pk_b",
+      signedDate: (now + 5) * 1000,
+    }), testChain), "Sandbox");
+    expect(second.status).toBe(200);
+    expect((await body(second)).platforms.ios.plan).toBe("member");
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE account_id = ? AND platform = 'ios' AND environment = 'Sandbox'").bind(account.id).first().count).toBe(1);
+
+    const raced = await withBlindIosRenewalInsert(() => postNotification(signedNotification(
+      "DID_CHANGE_RENEWAL_STATUS",
+      transactionPayload(account.id, { originalTransactionId: "orig_pk_c", signedDate: (now + 9) * 1000 }),
+      renewalPayload("orig_pk_c", 0),
+      { notificationUUID: "note-pk-blind", subtype: "AUTO_RENEW_DISABLED", signedDate: (now + 9) * 1000 },
+    )));
+    expect(raced.status).toBe(200);
+    expect(await body(raced)).toEqual({ ok: true });
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE account_id = ? AND platform = 'ios'").bind(account.id).first().count).toBe(1);
+    expect(env.DB.prepare("SELECT original_transaction_id FROM entitlements WHERE account_id = ? AND platform = 'ios'").bind(account.id).first().original_transaction_id).toBe("orig_pk_b");
+  });
+
+  it("accepts two first renewal notifications for different originals without a 500", async () => {
+    const token = await login("ios-renew-race@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-renew-race@example.com'").first();
+    const [left, right] = await Promise.all([
+      postNotification(signedNotification("DID_CHANGE_RENEWAL_STATUS", transactionPayload(account.id, {
+        originalTransactionId: "orig_race_left", signedDate: (now + 2) * 1000,
+      }), renewalPayload("orig_race_left", 0), {
+        notificationUUID: "note-race-left", subtype: "AUTO_RENEW_DISABLED", signedDate: (now + 2) * 1000,
+      })),
+      postNotification(signedNotification("DID_CHANGE_RENEWAL_STATUS", transactionPayload(account.id, {
+        originalTransactionId: "orig_race_right", signedDate: (now + 3) * 1000,
+      }), renewalPayload("orig_race_right", 1), {
+        notificationUUID: "note-race-right", subtype: "AUTO_RENEW_ENABLED", signedDate: (now + 3) * 1000,
+      })),
+    ]);
+    expect(left.status).not.toBe(500);
+    expect(right.status).not.toBe(500);
+    expect([left.status, right.status].every((status) => status === 200)).toBe(true);
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE account_id = ? AND platform = 'ios' AND environment = 'Sandbox'").bind(account.id).first().count).toBe(1);
   });
 });

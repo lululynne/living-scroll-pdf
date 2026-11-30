@@ -85,6 +85,7 @@ type AccountRow = {
 type EntitlementRow = {
   account_id: string;
   platform: string;
+  environment: string | null;
   source: string | null;
   plan: "free" | "member";
   member_until: string | null;
@@ -349,9 +350,9 @@ async function verifyCode(request: Request, env: Env, now: number, origin: strin
     ).bind(accountId, email, now, now).run();
     await env.DB.prepare(
       `INSERT INTO entitlements (
-         account_id, platform, source, plan, member_until, will_renew,
+         account_id, platform, environment, source, plan, member_until, will_renew,
          original_transaction_id, event_at, event_id, updated_at
-       ) VALUES (?, 'desktop', NULL, 'free', NULL, NULL, NULL, NULL, NULL, ?)`,
+       ) VALUES (?, 'desktop', '', NULL, 'free', NULL, NULL, NULL, NULL, NULL, ?)`,
     ).bind(accountId, now).run();
   }
   const token = randomToken(32);
@@ -404,7 +405,7 @@ async function me(request: Request, env: Env, now: number, origin: string): Prom
   if (session instanceof Response) return session;
   const account = await accountById(env.DB, session.account.id);
   if (!account) return json({ error: "unauthorized" }, 401, origin);
-  return json(await mePayload(env.DB, account, now), 200, origin);
+  return json(await mePayload(env.DB, account, now, iosViewEnvironment(request)), 200, origin);
 }
 
 async function accountById(db: D1Database, accountId: string): Promise<AccountRow | null> {
@@ -418,7 +419,12 @@ function membershipIsActive(account: AccountRow, now: number): boolean {
   return Number.isFinite(end) && Math.floor(end / 1000) > now;
 }
 
-async function mePayload(db: D1Database, account: AccountRow, now: number): Promise<Record<string, unknown>> {
+async function mePayload(
+  db: D1Database,
+  account: AccountRow,
+  now: number,
+  iosEnvironment: "Sandbox" | "Production" = "Production",
+): Promise<Record<string, unknown>> {
   const day = serverDay(now);
   const usage = await db.prepare("SELECT used FROM usage_daily WHERE account_id = ? AND server_day = ?")
     .bind(account.id, day).first<{ used: number }>();
@@ -435,7 +441,7 @@ async function mePayload(db: D1Database, account: AccountRow, now: number): Prom
     today_limit: member ? null : FREE_DAILY_LIMIT,
     today_remaining: member ? null : Math.max(0, FREE_DAILY_LIMIT - used),
     server_day: day,
-    platforms: await platformPayload(db, account, now),
+    platforms: await platformPayload(db, account, now, iosEnvironment),
   };
   if (appleAccountToken) payload.apple_account_token = appleAccountToken;
   return payload;
@@ -713,10 +719,10 @@ async function applyPaddleMembership(
   ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID).run();
   await env.DB.prepare(
     `INSERT INTO entitlements (
-       account_id, platform, source, plan, member_until, will_renew,
+       account_id, platform, environment, source, plan, member_until, will_renew,
        original_transaction_id, event_at, event_id, updated_at
-     ) VALUES (?, 'desktop', 'paddle', ?, ?, ?, NULL, ?, ?, ?)
-     ON CONFLICT(account_id, platform) DO UPDATE SET
+     ) VALUES (?, 'desktop', '', 'paddle', ?, ?, ?, NULL, ?, ?, ?)
+     ON CONFLICT(account_id, platform, environment) DO UPDATE SET
        source = excluded.source,
        plan = excluded.plan,
        member_until = excluded.member_until,
@@ -911,13 +917,18 @@ async function appleAccountTokenForMe(db: D1Database, account: AccountRow): Prom
   return row?.apple_account_token ?? created;
 }
 
-async function platformPayload(db: D1Database, account: AccountRow, now: number): Promise<Record<string, unknown>> {
+async function platformPayload(
+  db: D1Database,
+  account: AccountRow,
+  now: number,
+  iosEnvironment: "Sandbox" | "Production",
+): Promise<Record<string, unknown>> {
   const rows = await db.prepare(
-    `SELECT account_id, platform, source, plan, member_until, will_renew, original_transaction_id, event_at, event_id
+    `SELECT account_id, platform, environment, source, plan, member_until, will_renew, original_transaction_id, event_at, event_id
        FROM entitlements WHERE account_id = ?`,
   ).bind(account.id).all<EntitlementRow>();
   const desktop = rows.results.find((row) => row.platform === "desktop") ?? null;
-  const ios = rows.results.find((row) => row.platform === "ios") ?? null;
+  const ios = rows.results.find((row) => row.platform === "ios" && row.environment === iosEnvironment) ?? null;
   const desktopMember = membershipIsActive(account, now);
   const iosMember = iosIsActive(ios, now);
   return {
@@ -974,22 +985,59 @@ class IosOriginalOwnedError extends Error {
   }
 }
 
-function isIosOriginalConflict(error: unknown): boolean {
+function storedAppleEnvironment(environment: string | null): "Sandbox" | "Production" {
+  return environment === "Sandbox" || environment === "Xcode" ? "Sandbox" : "Production";
+}
+
+function iosViewEnvironment(request: Request): "Sandbox" | "Production" {
+  const header = request.headers.get("X-Apple-Environment")?.trim() ?? "";
+  return header === "Sandbox" || header === "Xcode" ? "Sandbox" : "Production";
+}
+
+function constraintText(error: unknown): string {
   const parts: string[] = [];
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current; depth += 1) {
     if (current instanceof Error) {
       parts.push(current.name, current.message);
-      current = current.cause;
+      current = (current as { cause?: unknown }).cause;
     } else {
       parts.push(String(current));
       break;
     }
   }
-  const text = parts.join(" ");
+  return parts.join(" ");
+}
+
+function isIosOriginalConflict(error: unknown): boolean {
+  const text = constraintText(error);
   return /unique constraint failed/i.test(text)
     && (/original_transaction_id/i.test(text) || /entitlements_ios_original/i.test(text));
 }
+
+function isIosEnvironmentKeyConflict(error: unknown): boolean {
+  const text = constraintText(error);
+  if (!/unique constraint failed/i.test(text)) return false;
+  if (/original_transaction_id/i.test(text) || /entitlements_ios_original/i.test(text)) return false;
+  return /account_id/i.test(text) && /platform/i.test(text) && /environment/i.test(text);
+}
+
+const IOS_ENVIRONMENT_ROW_SQL =
+  "SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios' AND environment = ?";
+
+const MEMBERSHIP_NEWER_SQL = `(
+         entitlements.event_at IS NULL
+         OR entitlements.event_at < excluded.event_at
+         OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)
+       )`;
+
+const RENEWAL_FROM_MEMBERSHIP_SQL = `(
+         excluded.will_renew IS NOT NULL AND (
+           entitlements.renewal_event_at IS NULL
+           OR entitlements.renewal_event_at < excluded.event_at
+           OR (entitlements.renewal_event_at = excluded.event_at AND COALESCE(entitlements.renewal_event_id, '') < excluded.event_id)
+         )
+       )`;
 
 async function saveIosEntitlement(
   db: D1Database,
@@ -1003,28 +1051,30 @@ async function saveIosEntitlement(
   environment: string | null,
   now: number,
 ): Promise<void> {
+  const storedEnvironment = storedAppleEnvironment(environment);
+  const renewalAt = willRenew === null ? null : eventAt;
+  const renewalId = willRenew === null ? null : eventID;
   try {
     await db.prepare(
       `INSERT INTO entitlements (
-         account_id, platform, source, plan, member_until, will_renew,
-         original_transaction_id, event_at, event_id, environment, updated_at
-       ) VALUES (?, 'ios', 'apple', ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(account_id, platform) DO UPDATE SET
-         source = excluded.source,
-         plan = excluded.plan,
-         member_until = excluded.member_until,
-         will_renew = COALESCE(excluded.will_renew, entitlements.will_renew),
-         original_transaction_id = excluded.original_transaction_id,
-         event_at = excluded.event_at,
-         event_id = excluded.event_id,
-         environment = COALESCE(excluded.environment, entitlements.environment),
-         updated_at = excluded.updated_at
-       WHERE entitlements.event_at IS NULL
-          OR entitlements.event_at < excluded.event_at
-          OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
-    ).bind(accountId, plan, memberUntil, willRenew, original, eventAt, eventID, environment, now).run();
+         account_id, platform, environment, source, plan, member_until, will_renew,
+         original_transaction_id, event_at, event_id, renewal_event_at, renewal_event_id, updated_at
+       ) VALUES (?, 'ios', ?, 'apple', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_id, platform, environment) DO UPDATE SET
+         source = CASE WHEN ${MEMBERSHIP_NEWER_SQL} THEN excluded.source ELSE entitlements.source END,
+         plan = CASE WHEN ${MEMBERSHIP_NEWER_SQL} THEN excluded.plan ELSE entitlements.plan END,
+         member_until = CASE WHEN ${MEMBERSHIP_NEWER_SQL} THEN excluded.member_until ELSE entitlements.member_until END,
+         original_transaction_id = CASE WHEN ${MEMBERSHIP_NEWER_SQL} THEN excluded.original_transaction_id ELSE entitlements.original_transaction_id END,
+         event_at = CASE WHEN ${MEMBERSHIP_NEWER_SQL} THEN excluded.event_at ELSE entitlements.event_at END,
+         event_id = CASE WHEN ${MEMBERSHIP_NEWER_SQL} THEN excluded.event_id ELSE entitlements.event_id END,
+         will_renew = CASE WHEN ${RENEWAL_FROM_MEMBERSHIP_SQL} THEN excluded.will_renew ELSE entitlements.will_renew END,
+         renewal_event_at = CASE WHEN ${RENEWAL_FROM_MEMBERSHIP_SQL} THEN excluded.event_at ELSE entitlements.renewal_event_at END,
+         renewal_event_id = CASE WHEN ${RENEWAL_FROM_MEMBERSHIP_SQL} THEN excluded.event_id ELSE entitlements.renewal_event_id END,
+         updated_at = CASE WHEN ${MEMBERSHIP_NEWER_SQL} OR ${RENEWAL_FROM_MEMBERSHIP_SQL} THEN excluded.updated_at ELSE entitlements.updated_at END
+       WHERE ${MEMBERSHIP_NEWER_SQL} OR ${RENEWAL_FROM_MEMBERSHIP_SQL}`,
+    ).bind(accountId, storedEnvironment, plan, memberUntil, willRenew, original, eventAt, eventID, renewalAt, renewalId, now).run();
   } catch (error) {
-    if (isIosOriginalConflict(error)) throw new IosOriginalOwnedError();
+    if (isIosOriginalConflict(error) || isIosEnvironmentKeyConflict(error)) throw new IosOriginalOwnedError();
     throw error;
   }
 }
@@ -1039,30 +1089,44 @@ async function touchIosRenewal(
   environment: string | null,
   now: number,
 ): Promise<void> {
-  try {
-    const updated = await db.prepare(
-      `UPDATE entitlements
+  const storedEnvironment = storedAppleEnvironment(environment);
+  const renewSql = `UPDATE entitlements
           SET will_renew = ?, renewal_event_at = ?, renewal_event_id = ?
-        WHERE account_id = ? AND platform = 'ios'
+        WHERE account_id = ? AND platform = 'ios' AND environment = ?
           AND (renewal_event_at IS NULL OR renewal_event_at < ?
-               OR (renewal_event_at = ? AND COALESCE(renewal_event_id, '') < ?))`,
-    ).bind(willRenew, eventAt, eventID, accountId, eventAt, eventAt, eventID).run();
+               OR (renewal_event_at = ? AND COALESCE(renewal_event_id, '') < ?))`;
+  const renewBind = [willRenew, eventAt, eventID, accountId, storedEnvironment, eventAt, eventAt, eventID] as const;
+  try {
+    const updated = await db.prepare(renewSql).bind(...renewBind).run();
     if ((updated.meta.changes ?? 0) === 1) return;
-    const existing = await db.prepare("SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios'")
-      .bind(accountId).first<{ account_id: string }>();
+    const existing = await db.prepare(IOS_ENVIRONMENT_ROW_SQL)
+      .bind(accountId, storedEnvironment).first<{ account_id: string }>();
     if (existing) return;
     // No membership row yet. Keep event_at NULL so a later SUBSCRIBED or
     // DID_RENEW, even one signed earlier, can still write the high-water.
     await logWebhook(db, eventID, "apple_renewal_status_pending", JSON.stringify({ original, will_renew: willRenew }), now);
     await db.prepare(
       `INSERT INTO entitlements (
-         account_id, platform, source, plan, member_until, will_renew,
-         original_transaction_id, event_at, event_id, environment,
+         account_id, platform, environment, source, plan, member_until, will_renew,
+         original_transaction_id, event_at, event_id,
          renewal_event_at, renewal_event_id, updated_at
-       ) VALUES (?, 'ios', 'apple', 'free', NULL, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
-    ).bind(accountId, willRenew, original, environment, eventAt, eventID, now).run();
+       ) VALUES (?, 'ios', ?, 'apple', 'free', NULL, ?, ?, NULL, NULL, ?, ?, ?)
+       ON CONFLICT(account_id, platform, environment) DO UPDATE SET
+         will_renew = excluded.will_renew,
+         renewal_event_at = excluded.renewal_event_at,
+         renewal_event_id = excluded.renewal_event_id
+       WHERE entitlements.renewal_event_at IS NULL
+          OR entitlements.renewal_event_at < excluded.renewal_event_at
+          OR (entitlements.renewal_event_at = excluded.renewal_event_at
+              AND COALESCE(entitlements.renewal_event_id, '') < excluded.renewal_event_id)`,
+    ).bind(accountId, storedEnvironment, willRenew, original, eventAt, eventID, now).run();
   } catch (error) {
     if (isIosOriginalConflict(error)) throw new IosOriginalOwnedError();
+    if (isIosEnvironmentKeyConflict(error)) {
+      await logWebhook(db, eventID, "apple_ios_environment_conflict", JSON.stringify({ original, will_renew: willRenew }), now);
+      await db.prepare(renewSql).bind(...renewBind).run();
+      return;
+    }
     throw error;
   }
 }
@@ -1074,9 +1138,9 @@ async function recordAppleNotification(db: D1Database, uuid: string, type: strin
   ).bind(uuid, type, signedDate, now).run();
 }
 
-async function currentMe(db: D1Database, account: AccountRow, now: number, origin: string): Promise<Response> {
+async function currentMe(db: D1Database, account: AccountRow, now: number, origin: string, request: Request): Promise<Response> {
   const fresh = (await accountById(db, account.id)) ?? account;
-  return json(await mePayload(db, fresh, now), 200, origin);
+  return json(await mePayload(db, fresh, now, iosViewEnvironment(request)), 200, origin);
 }
 
 async function appleTransaction(
@@ -1108,7 +1172,7 @@ async function appleTransaction(
   if (!original || signedDate === null) return json({ error: "apple_signature_invalid" }, 400, origin);
   if (await appleOriginalDeleted(env.DB, original)) {
     await logWebhook(env.DB, transactionId, "apple_deleted_transaction", JSON.stringify({ original }), now);
-    return currentMe(env.DB, session.account, now, origin);
+    return currentMe(env.DB, session.account, now, origin, request);
   }
   const environment = appleEnvironment(payload);
   const ownerId = await iosOwnerId(env.DB, original);
@@ -1118,7 +1182,7 @@ async function appleTransaction(
   if (!appAccountToken) {
     if (!boundToCurrent) {
       await logWebhook(env.DB, transactionId, "apple_account_token_missing", JSON.stringify({ original }), now);
-      return currentMe(env.DB, session.account, now, origin);
+      return currentMe(env.DB, session.account, now, origin, request);
     }
   } else {
     const tokenAccount = await accountByAppleToken(env.DB, appAccountToken);
@@ -1127,7 +1191,7 @@ async function appleTransaction(
     }
     if (!tokenAccount && !boundToCurrent) {
       await logWebhook(env.DB, transactionId, "apple_account_token_not_found", JSON.stringify({ appAccountToken, original }), now);
-      return currentMe(env.DB, session.account, now, origin);
+      return currentMe(env.DB, session.account, now, origin, request);
     }
   }
   const revocation = millisValue(payload.revocationDate);
@@ -1151,7 +1215,7 @@ async function appleTransaction(
     throw error;
   }
   await noteAppleSandbox(env.DB, transactionId, environment, JSON.stringify({ original }), now);
-  return currentMe(env.DB, session.account, now, origin);
+  return currentMe(env.DB, session.account, now, origin, request);
 }
 
 async function appleNotification(

@@ -4,6 +4,8 @@ export default defineWorkersConfig(async () => {
   const migrations = await readD1Migrations(new URL("./migrations", import.meta.url).pathname);
   return {
     test: {
+      include: ["test/account-worker.test.ts"],
+      exclude: ["test/node-account-worker.test.js", "**/node_modules/**", "**/dist/**"],
       setupFiles: ["./test/apply-migrations.ts"],
       poolOptions: {
         workers: {
