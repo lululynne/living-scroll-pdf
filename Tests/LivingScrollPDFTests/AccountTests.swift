@@ -215,6 +215,27 @@ final class AccountTests: XCTestCase {
         XCTAssertEqual(lines.ios, L("手机版：普通", "iPhone: Standard"))
     }
 
+    func testFreeDesktopStatusShowsCapturesRemainingToday() {
+        let free = AccountSnapshot(
+            accountID: "acct", email: "person@example.com", plan: "free",
+            memberUntil: nil, membershipVerifiedAt: nil,
+            todayUsed: 2, todayLimit: 5, todayRemaining: 3, serverDay: "2026-11-30",
+            platforms: AccountPlatforms(
+                desktop: PlatformMembership(plan: "free", memberUntil: nil, source: nil, willRenew: nil),
+                ios: PlatformMembership(plan: "free", memberUntil: nil, source: nil, willRenew: nil)))
+        let lines = AccountStatusCopy.lines(for: free, now: testNow)
+        XCTAssertEqual(lines.desktop, L("电脑版：免费 · 今天还剩 3 次", "Mac: Free · 3 left today"))
+        XCTAssertEqual(lines.ios, L("手机版：普通", "iPhone: Standard"))
+
+        let inferred = AccountSnapshot(
+            accountID: "acct", email: "person@example.com", plan: "free",
+            memberUntil: nil, membershipVerifiedAt: nil,
+            todayUsed: 1, todayLimit: 5, todayRemaining: nil, serverDay: "2026-11-30",
+            platforms: free.platforms)
+        XCTAssertEqual(AccountStatusCopy.lines(for: inferred, now: testNow).desktop,
+                       L("电脑版：免费 · 今天还剩 4 次", "Mac: Free · 4 left today"))
+    }
+
     func testPhoneMembershipDoesNotUnlockDesktopFeatures() {
         let future = testNow.addingTimeInterval(30 * 24 * 60 * 60)
         let trap = AccountSnapshot(
@@ -229,7 +250,7 @@ final class AccountTests: XCTestCase {
         XCTAssertFalse(Membership.allowsSnapshot(trap, now: testNow))
         XCTAssertFalse(trap.isMember)
         let lines = AccountStatusCopy.lines(for: trap, now: testNow)
-        XCTAssertEqual(lines.desktop, L("电脑版：免费", "Mac: Free"))
+        XCTAssertEqual(lines.desktop, L("电脑版：免费 · 今天还剩 5 次", "Mac: Free · 5 left today"))
         XCTAssertEqual(lines.ios, L("手机版：会员", "iPhone: Member"))
     }
 

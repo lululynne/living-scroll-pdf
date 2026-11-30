@@ -486,6 +486,40 @@ function postTransaction(token, jws) {
   }, token);
 }
 
+function postAppleRaw(path, body, headers = {}, token) {
+  const requestHeaders = new Headers(headers);
+  if (token) requestHeaders.set("Authorization", `Bearer ${token}`);
+  if (!requestHeaders.has("content-type")) requestHeaders.set("content-type", "application/json");
+  const init = { method: "POST", headers: requestHeaders, body };
+  if (body instanceof ReadableStream) init.duplex = "half";
+  return handleRequest(new Request(`https://api.example.invalid${path}`, init), env, () => now, {
+    emailSender, paddleClient: paddle, appleRootDer: testChain.rootDer,
+  });
+}
+
+async function withHiddenIosOwnerLookup(work) {
+  const originalPrepare = env.DB.prepare;
+  let hidden = false;
+  env.DB.prepare = function (sql) {
+    if (!hidden && String(sql).includes("platform = 'ios' AND original_transaction_id")) {
+      hidden = true;
+      const empty = {
+        bind() { return empty; },
+        first() { return null; },
+        run() { return { success: true, meta: { changes: 0 } }; },
+        all() { return { results: [], success: true, meta: { changes: 0 } }; },
+      };
+      return empty;
+    }
+    return originalPrepare.call(env.DB, sql);
+  };
+  try {
+    return await work();
+  } finally {
+    env.DB.prepare = originalPrepare;
+  }
+}
+
 describe("apple purchases and separate platform membership", () => {
   const verifyOptions = () => ({
     rootDer: testChain.rootDer,
@@ -736,5 +770,161 @@ describe("apple purchases and separate platform membership", () => {
     const after = await body(await call("/me", {}, again));
     expect(after.platforms.ios.plan).toBe("free");
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_live'").first().count).toBe(0);
+  });
+
+  it("revokes an Apple transaction when revocationDate is present", async () => {
+    const token = await login("ios-revoke@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-revoke@example.com'").first();
+    const original = "orig_revoke";
+    const granted = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: original,
+    }), testChain)));
+    expect(granted.platforms.ios.plan).toBe("member");
+    const revoked = await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: original,
+      revocationDate: now * 1000,
+      signedDate: (now + 15) * 1000,
+      transactionId: "tx_revoke",
+    }), testChain));
+    expect(revoked.status).toBe(200);
+    const me = await body(revoked);
+    expect(me.platforms.ios.plan).toBe("free");
+    expect(me.platforms.ios.will_renew).toBe(false);
+    expect(me.plan).toBe("free");
+    expect(me.today_limit).toBe(5);
+    expect(Date.parse(me.platforms.ios.member_until) / 1000).toBeLessThanOrEqual(now);
+  });
+
+  it("rejects a JWS whose alg is not ES256", async () => {
+    const payload = transactionPayload("11111111-1111-4111-8111-111111111111");
+    await expect(verifyAppleSignedPayload(signJws(payload, testChain, { alg: "HS256" }), verifyOptions()))
+      .rejects.toMatchObject({ code: "apple_signature_invalid" });
+    const token = await login("ios-alg@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-alg@example.com'").first();
+    const rejected = await postTransaction(token, signJws(transactionPayload(account.id, {
+      originalTransactionId: "orig_alg",
+    }), testChain, { alg: "RS256" }));
+    expect(rejected.status).toBe(400);
+    expect(await body(rejected)).toEqual({ error: "apple_signature_invalid" });
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_alg'").first().count).toBe(0);
+  });
+
+  it("rejects a notification whose inner JWS fails without recording its UUID", async () => {
+    const token = await login("ios-inner@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-inner@example.com'").first();
+    const original = "orig_inner";
+    const badInner = signJws(transactionPayload(account.id, { originalTransactionId: original }), makeChain({ breakLeaf: true }));
+    const failed = await postNotification(signJws({
+      notificationType: "SUBSCRIBED",
+      notificationUUID: "note-inner-fail",
+      signedDate: now * 1000,
+      data: {
+        bundleId: env.APPLE_BUNDLE_ID,
+        environment: "Sandbox",
+        signedTransactionInfo: badInner,
+      },
+    }, testChain));
+    expect(failed.status).toBe(400);
+    expect(await body(failed)).toEqual({ error: "apple_signature_invalid" });
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM apple_notifications WHERE notification_uuid = 'note-inner-fail'").first().count).toBe(0);
+
+    const accepted = await postNotification(signedNotification("SUBSCRIBED", transactionPayload(account.id, {
+      originalTransactionId: original,
+    }), renewalPayload(original, 1), { notificationUUID: "note-inner-fail" }));
+    expect(accepted.status).toBe(200);
+    const me = await body(await call("/me", {}, token));
+    expect(me.platforms.ios.plan).toBe("member");
+    expect(env.DB.prepare("SELECT notification_uuid FROM apple_notifications WHERE notification_uuid = 'note-inner-fail'").first().notification_uuid).toBe("note-inner-fail");
+  });
+
+  it("returns 409 when a transaction insert loses the ios original unique race", async () => {
+    const tokenA = await login("ios-race-a@example.com");
+    const tokenB = await login("ios-race-b@example.com");
+    const a = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-race-a@example.com'").first();
+    const b = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-race-b@example.com'").first();
+    expect((await postTransaction(tokenA, signJws(transactionPayload(a.id, { originalTransactionId: "orig_race" }), testChain))).status).toBe(200);
+    const raced = await withHiddenIosOwnerLookup(() => postTransaction(tokenB, signJws(transactionPayload(b.id, {
+      originalTransactionId: "orig_race",
+      transactionId: "tx_race",
+      signedDate: (now + 5) * 1000,
+    }), testChain)));
+    expect(raced.status).toBe(409);
+    expect(await body(raced)).toEqual({ error: "apple_transaction_owned" });
+    expect(env.DB.prepare("SELECT account_id FROM entitlements WHERE original_transaction_id = 'orig_race'").first().account_id).toBe(a.id);
+    expect(env.DB.prepare("SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios'").bind(b.id).first()).toBeNull();
+  });
+
+  it("logs and returns 200 when a notification insert loses the ios original unique race", async () => {
+    const tokenB = await login("ios-note-race-b@example.com");
+    const tokenA = await login("ios-note-race-a@example.com");
+    const a = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-note-race-a@example.com'").first();
+    const b = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-note-race-b@example.com'").first();
+    expect((await postTransaction(tokenA, signJws(transactionPayload(a.id, { originalTransactionId: "orig_note_race" }), testChain))).status).toBe(200);
+    const raced = await withHiddenIosOwnerLookup(() => postNotification(signedNotification("SUBSCRIBED", transactionPayload(b.id, {
+      originalTransactionId: "orig_note_race",
+      signedDate: (now + 8) * 1000,
+    }), renewalPayload("orig_note_race", 1), {
+      notificationUUID: "note-unique-race",
+      signedDate: (now + 8) * 1000,
+    })));
+    expect(raced.status).toBe(200);
+    expect(await body(raced)).toEqual({ ok: true });
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-unique-race'").first().kind).toBe("apple_transaction_owned");
+    expect(env.DB.prepare("SELECT account_id FROM entitlements WHERE original_transaction_id = 'orig_note_race'").first().account_id).toBe(a.id);
+    expect((await body(await call("/me", {}, tokenB))).platforms.ios.plan).toBe("free");
+    expect(env.DB.prepare("SELECT notification_uuid FROM apple_notifications WHERE notification_uuid = 'note-unique-race'").first().notification_uuid).toBe("note-unique-race");
+  });
+
+  it("accepts only the monthly and yearly iOS product ids", async () => {
+    const token = await login("ios-product@example.com");
+    const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'ios-product@example.com'").first();
+    const unknown = await postTransaction(token, signJws(transactionPayload(account.id, {
+      productId: "io.github.lululynne.livingscrollpdf.ios.tip",
+      originalTransactionId: "orig_unknown_product",
+    }), testChain));
+    expect(unknown.status).toBe(400);
+    expect(await body(unknown)).toEqual({ error: "apple_product_unknown" });
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_unknown_product'").first().count).toBe(0);
+
+    const yearly = await body(await postTransaction(token, signJws(transactionPayload(account.id, {
+      productId: "io.github.lululynne.livingscrollpdf.ios.member.yearly",
+      originalTransactionId: "orig_yearly",
+    }), testChain)));
+    expect(yearly.platforms.ios.plan).toBe("member");
+    expect(yearly.platforms.desktop.plan).toBe("free");
+
+    const note = await postNotification(signedNotification("SUBSCRIBED", transactionPayload(account.id, {
+      productId: "io.github.lululynne.livingscrollpdf.ios.extra",
+      originalTransactionId: "orig_unknown_note",
+    }), renewalPayload("orig_unknown_note", 1), { notificationUUID: "note-unknown-product" }));
+    expect(note.status).toBe(200);
+    expect(await body(note)).toEqual({ ok: true });
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE original_transaction_id = 'orig_unknown_note'").first().count).toBe(0);
+    expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE event_id = 'note-unknown-product'").first().kind).toBe("apple_product_unknown");
+    const iosOriginal = env.DB.prepare("SELECT original_transaction_id, plan FROM entitlements WHERE account_id = ? AND platform = 'ios'").bind(account.id).first();
+    expect(iosOriginal).toEqual({ original_transaction_id: "orig_yearly", plan: "member" });
+  });
+
+  it("rejects apple request bodies larger than 1 MB", async () => {
+    const token = await login("ios-body@example.com");
+    const over = String(1024 * 1024 + 1);
+    const declaredTransaction = await postAppleRaw("/apple/transactions", JSON.stringify({ signed_transaction: "x" }), {
+      "content-length": over,
+    }, token);
+    expect(declaredTransaction.status).toBe(413);
+    expect(await body(declaredTransaction)).toEqual({ error: "payload_too_large" });
+    const declaredNotification = await postAppleRaw("/apple/notifications", JSON.stringify({ signedPayload: "x" }), {
+      "content-length": over,
+    });
+    expect(declaredNotification.status).toBe(413);
+    expect(await body(declaredNotification)).toEqual({ error: "payload_too_large" });
+
+    const oversized = "x".repeat(1024 * 1024 + 1);
+    const actualTransaction = await postAppleRaw("/apple/transactions", oversized, { "content-length": "10" }, token);
+    expect(actualTransaction.status).toBe(413);
+    const actualNotification = await postAppleRaw("/apple/notifications", oversized, { "content-length": "10" });
+    expect(actualNotification.status).toBe(413);
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM apple_notifications").first().count).toBe(0);
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM entitlements WHERE platform = 'ios' AND account_id = (SELECT id FROM accounts WHERE email = 'ios-body@example.com')").first().count).toBe(0);
   });
 });

@@ -47,16 +47,26 @@ struct AccountPlatforms: Codable, Equatable {
 
 enum AccountStatusCopy {
     static func lines(for snapshot: AccountSnapshot, now: Date = Date()) -> (desktop: String, ios: String) {
-        (desktop: desktopLine(snapshot.platforms.desktop, now: now),
+        (desktop: desktopLine(snapshot, now: now),
          ios: phoneLine(snapshot.platforms.ios, now: now))
     }
 
-    private static func desktopLine(_ membership: PlatformMembership, now: Date) -> String {
+    /// Menu and the account window both read this. Free desktop users keep the
+    /// remaining daily captures visible; an active desktop membership does not.
+    private static func desktopLine(_ snapshot: AccountSnapshot, now: Date) -> String {
+        let membership = snapshot.platforms.desktop
         if membership.plan == "member", let until = membership.memberUntil, until > now {
             let day = shanghaiDay(until)
             return L("电脑版：会员（到 \(day)）", "Mac: Member (until \(day))")
         }
-        return L("电脑版：免费", "Mac: Free")
+        let remaining = desktopRemaining(snapshot)
+        return L("电脑版：免费 · 今天还剩 \(remaining) 次", "Mac: Free · \(remaining) left today")
+    }
+
+    private static func desktopRemaining(_ snapshot: AccountSnapshot) -> Int {
+        if let remaining = snapshot.todayRemaining { return max(0, remaining) }
+        let limit = snapshot.todayLimit ?? LocalUsageLedger.dailyLimit
+        return max(0, limit - max(0, snapshot.todayUsed))
     }
 
     private static func phoneLine(_ membership: PlatformMembership, now: Date) -> String {

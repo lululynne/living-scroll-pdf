@@ -34,6 +34,11 @@ import {
 } from "./apple";
 
 const FREE_DAILY_LIMIT = 5;
+const APPLE_BODY_LIMIT_BYTES = 1024 * 1024;
+const APPLE_IOS_MEMBER_PRODUCTS = new Set([
+  "io.github.lululynne.livingscrollpdf.ios.member.monthly",
+  "io.github.lululynne.livingscrollpdf.ios.member.yearly",
+]);
 const CODE_TTL_SECONDS = 10 * 60;
 const CODE_MAX_ATTEMPTS = 5;
 const SESSION_TTL_SECONDS = 180 * 24 * 60 * 60;
@@ -169,6 +174,50 @@ function json(body: unknown, status: number, origin: string): Response {
 async function readJson(request: Request): Promise<RequestBody | null> {
   try {
     const value = (await request.json()) as unknown;
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as RequestBody) : null;
+  } catch {
+    return null;
+  }
+}
+
+function declaredBodyTooLarge(request: Request): boolean {
+  const declared = request.headers.get("content-length");
+  if (declared === null || declared.trim() === "") return false;
+  const length = Number(declared);
+  return !Number.isFinite(length) || length < 0 || length > APPLE_BODY_LIMIT_BYTES;
+}
+
+async function readAppleJson(request: Request): Promise<RequestBody | null | "too_large"> {
+  if (declaredBodyTooLarge(request)) return "too_large";
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > APPLE_BODY_LIMIT_BYTES) {
+        try { await reader.cancel(); } catch { /* the oversized body is discarded */ }
+        return "too_large";
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch (error) {
+    try { await reader.cancel(); } catch { /* already failing */ }
+    throw error;
+  }
+  if (total === 0) return null;
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    const value = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
     return value && typeof value === "object" && !Array.isArray(value) ? (value as RequestBody) : null;
   } catch {
     return null;
@@ -898,6 +947,30 @@ async function appleOriginalDeleted(db: D1Database, original: string): Promise<b
   return Boolean(row);
 }
 
+class IosOriginalOwnedError extends Error {
+  constructor() {
+    super("entitlements_ios_original");
+    this.name = "IosOriginalOwnedError";
+  }
+}
+
+function isIosOriginalConflict(error: unknown): boolean {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    if (current instanceof Error) {
+      parts.push(current.name, current.message);
+      current = current.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  const text = parts.join(" ");
+  return /unique constraint failed/i.test(text)
+    && (/original_transaction_id/i.test(text) || /entitlements_ios_original/i.test(text));
+}
+
 async function saveIosEntitlement(
   db: D1Database,
   accountId: string,
@@ -909,24 +982,29 @@ async function saveIosEntitlement(
   eventID: string,
   now: number,
 ): Promise<void> {
-  await db.prepare(
-    `INSERT INTO entitlements (
-       account_id, platform, source, plan, member_until, will_renew,
-       original_transaction_id, event_at, event_id, updated_at
-     ) VALUES (?, 'ios', 'apple', ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(account_id, platform) DO UPDATE SET
-       source = excluded.source,
-       plan = excluded.plan,
-       member_until = excluded.member_until,
-       will_renew = COALESCE(excluded.will_renew, entitlements.will_renew),
-       original_transaction_id = excluded.original_transaction_id,
-       event_at = excluded.event_at,
-       event_id = excluded.event_id,
-       updated_at = excluded.updated_at
-     WHERE entitlements.event_at IS NULL
-        OR entitlements.event_at < excluded.event_at
-        OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
-  ).bind(accountId, plan, memberUntil, willRenew, original, eventAt, eventID, now).run();
+  try {
+    await db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, source, plan, member_until, will_renew,
+         original_transaction_id, event_at, event_id, updated_at
+       ) VALUES (?, 'ios', 'apple', ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_id, platform) DO UPDATE SET
+         source = excluded.source,
+         plan = excluded.plan,
+         member_until = excluded.member_until,
+         will_renew = COALESCE(excluded.will_renew, entitlements.will_renew),
+         original_transaction_id = excluded.original_transaction_id,
+         event_at = excluded.event_at,
+         event_id = excluded.event_id,
+         updated_at = excluded.updated_at
+       WHERE entitlements.event_at IS NULL
+          OR entitlements.event_at < excluded.event_at
+          OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
+    ).bind(accountId, plan, memberUntil, willRenew, original, eventAt, eventID, now).run();
+  } catch (error) {
+    if (isIosOriginalConflict(error)) throw new IosOriginalOwnedError();
+    throw error;
+  }
 }
 
 async function touchIosRenewal(
@@ -938,24 +1016,29 @@ async function touchIosRenewal(
   eventID: string,
   now: number,
 ): Promise<void> {
-  const updated = await db.prepare(
-    `UPDATE entitlements
-        SET will_renew = ?, source = 'apple', original_transaction_id = ?,
-            event_at = ?, event_id = ?, updated_at = ?
-      WHERE account_id = ? AND platform = 'ios'
-        AND (event_at IS NULL OR event_at < ?
-             OR (event_at = ? AND COALESCE(event_id, '') < ?))`,
-  ).bind(willRenew, original, eventAt, eventID, now, accountId, eventAt, eventAt, eventID).run();
-  if ((updated.meta.changes ?? 0) === 1) return;
-  const existing = await db.prepare("SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios'")
-    .bind(accountId).first<{ account_id: string }>();
-  if (existing) return;
-  await db.prepare(
-    `INSERT INTO entitlements (
-       account_id, platform, source, plan, member_until, will_renew,
-       original_transaction_id, event_at, event_id, updated_at
-     ) VALUES (?, 'ios', 'apple', 'free', NULL, ?, ?, ?, ?, ?)`,
-  ).bind(accountId, willRenew, original, eventAt, eventID, now).run();
+  try {
+    const updated = await db.prepare(
+      `UPDATE entitlements
+          SET will_renew = ?, source = 'apple', original_transaction_id = ?,
+              event_at = ?, event_id = ?, updated_at = ?
+        WHERE account_id = ? AND platform = 'ios'
+          AND (event_at IS NULL OR event_at < ?
+               OR (event_at = ? AND COALESCE(event_id, '') < ?))`,
+    ).bind(willRenew, original, eventAt, eventID, now, accountId, eventAt, eventAt, eventID).run();
+    if ((updated.meta.changes ?? 0) === 1) return;
+    const existing = await db.prepare("SELECT account_id FROM entitlements WHERE account_id = ? AND platform = 'ios'")
+      .bind(accountId).first<{ account_id: string }>();
+    if (existing) return;
+    await db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, source, plan, member_until, will_renew,
+         original_transaction_id, event_at, event_id, updated_at
+       ) VALUES (?, 'ios', 'apple', 'free', NULL, ?, ?, ?, ?, ?)`,
+    ).bind(accountId, willRenew, original, eventAt, eventID, now).run();
+  } catch (error) {
+    if (isIosOriginalConflict(error)) throw new IosOriginalOwnedError();
+    throw error;
+  }
 }
 
 async function recordAppleNotification(db: D1Database, uuid: string, type: string, signedDate: number, now: number): Promise<void> {
@@ -979,7 +1062,9 @@ async function appleTransaction(
 ): Promise<Response> {
   const session = await requireSession(request, env, now, origin);
   if (session instanceof Response) return session;
-  const body = await readJson(request);
+  const parsed = await readAppleJson(request);
+  if (parsed === "too_large") return json({ error: "payload_too_large" }, 413, origin);
+  const body = parsed;
   const signed = typeof body?.signed_transaction === "string" ? body.signed_transaction.trim() : "";
   if (!signed) return json({ error: "apple_signature_invalid" }, 400, origin);
   let payload: Record<string, unknown>;
@@ -989,6 +1074,8 @@ async function appleTransaction(
     if (error instanceof AppleVerifyError) return json({ error: error.code }, 400, origin);
     throw error;
   }
+  const productId = stringValue(payload.productId).trim();
+  if (!APPLE_IOS_MEMBER_PRODUCTS.has(productId)) return json({ error: "apple_product_unknown" }, 400, origin);
   const original = stringValue(payload.originalTransactionId).trim();
   const signedDate = millisValue(payload.signedDate);
   const transactionId = stringValue(payload.transactionId).trim() || original;
@@ -1009,19 +1096,24 @@ async function appleTransaction(
     if (tokenAccount.id !== session.account.id) return json({ error: "apple_transaction_owned" }, 409, origin);
   }
   const revocation = millisValue(payload.revocationDate);
-  if (revocation !== null) {
-    await saveIosEntitlement(env.DB, session.account.id, "free", isoFromMillis(now * 1000), 0, original, signedDate, transactionId, now);
-  } else {
-    const expires = millisValue(payload.expiresDate);
-    if (expires === null) {
-      await logWebhook(env.DB, transactionId, "apple_missing_expires", JSON.stringify({ original }), now);
+  try {
+    if (revocation !== null) {
+      await saveIosEntitlement(env.DB, session.account.id, "free", isoFromMillis(now * 1000), 0, original, signedDate, transactionId, now);
     } else {
-      const member = Math.floor(expires / 1000) > now;
-      await saveIosEntitlement(
-        env.DB, session.account.id, member ? "member" : "free", isoFromMillis(expires), member ? 1 : 0,
-        original, signedDate, transactionId, now,
-      );
+      const expires = millisValue(payload.expiresDate);
+      if (expires === null) {
+        await logWebhook(env.DB, transactionId, "apple_missing_expires", JSON.stringify({ original }), now);
+      } else {
+        const member = Math.floor(expires / 1000) > now;
+        await saveIosEntitlement(
+          env.DB, session.account.id, member ? "member" : "free", isoFromMillis(expires), member ? 1 : 0,
+          original, signedDate, transactionId, now,
+        );
+      }
     }
+  } catch (error) {
+    if (error instanceof IosOriginalOwnedError) return json({ error: "apple_transaction_owned" }, 409, origin);
+    throw error;
   }
   return currentMe(env.DB, session.account, now, origin);
 }
@@ -1033,7 +1125,9 @@ async function appleNotification(
   origin: string,
   services: WorkerServices,
 ): Promise<Response> {
-  const body = await readJson(request);
+  const parsed = await readAppleJson(request);
+  if (parsed === "too_large") return json({ error: "payload_too_large" }, 413, origin);
+  const body = parsed;
   const signed = typeof body?.signedPayload === "string" ? body.signedPayload.trim() : "";
   if (!signed) return json({ error: "apple_signature_invalid" }, 400, origin);
   let payload: Record<string, unknown>;
@@ -1073,8 +1167,19 @@ async function appleNotification(
     await recordAppleNotification(env.DB, notificationUUID, notificationType, signedDate, now);
     return json({ ok: true }, 200, origin);
   }
+  const productId = stringValue(transaction.productId).trim() || stringValue(renewal.productId).trim();
+  if (!APPLE_IOS_MEMBER_PRODUCTS.has(productId)) {
+    await logWebhook(env.DB, notificationUUID, "apple_product_unknown", JSON.stringify({ productId, original }), now);
+    await recordAppleNotification(env.DB, notificationUUID, notificationType, signedDate, now);
+    return json({ ok: true }, 200, origin);
+  }
   const account = await resolveAppleNotificationAccount(env.DB, original, stringValue(transaction.appAccountToken), notificationUUID, now);
-  if (account) await applyAppleNotification(env.DB, account.id, notificationType, subtype, transaction, renewal, original, signedDate, notificationUUID, now);
+  try {
+    if (account) await applyAppleNotification(env.DB, account.id, notificationType, subtype, transaction, renewal, original, signedDate, notificationUUID, now);
+  } catch (error) {
+    if (!(error instanceof IosOriginalOwnedError)) throw error;
+    await logWebhook(env.DB, notificationUUID, "apple_transaction_owned", JSON.stringify({ original }), now);
+  }
   await recordAppleNotification(env.DB, notificationUUID, notificationType, signedDate, now);
   return json({ ok: true }, 200, origin);
 }
