@@ -1382,3 +1382,152 @@ describe("revision 2: share keys, pages, and zips", () => {
     expect(config.observability.logs.invocation_logs).toBe(false);
   });
 });
+
+describe("revision 3: share expiry values", () => {
+  it("refuses expires_in names inherited from Object.prototype, and the share list keeps working", async () => {
+    const { token } = await member("ttl-proto@example.com");
+    const item = await uploaded(token);
+    for (const value of ["toString", "constructor", "hasOwnProperty", "__proto__", "valueOf", "isPrototypeOf"]) {
+      const response = await call("/cloud/shares", { method: "POST", body: JSON.stringify({ item_ids: [item.id], expires_in: value }) }, token);
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toBe("invalid_expires_in");
+    }
+    for (const value of [7, true, ["7d"], { "7d": 1 }, ""]) {
+      const response = await call("/cloud/shares", { method: "POST", body: JSON.stringify({ item_ids: [item.id], expires_in: value }) }, token);
+      expect(response.status).toBe(400);
+    }
+    expect(count("share_packages")).toBe(0);
+    const listed = await call("/cloud/shares", {}, token);
+    expect(listed.status).toBe(200);
+    expect((await listed.json()).shares).toEqual([]);
+  });
+
+  it("lists a share whose stored expiry is not a number as expired instead of a 500, and its link stays closed", async () => {
+    const { token } = await member("ttl-bad-row@example.com");
+    const item = await uploaded(token);
+    const good = await share(token, [item.id], { expires_in: "7d" });
+    const bad = [];
+    for (const stored of [`${now}function toString() { [native code] }`, "NaN", 1e300]) {
+      const link = await share(token, [item.id], { expires_in: "1d" });
+      env.DB.prepare("UPDATE share_packages SET expires_at = ? WHERE id = ?").bind(stored, link.share.id).run();
+      bad.push(link);
+    }
+    const listed = await call("/cloud/shares", {}, token);
+    expect(listed.status).toBe(200);
+    const rows = (await listed.json()).shares;
+    expect(rows).toHaveLength(4);
+    for (const link of bad) {
+      const row = rows.find((entry) => entry.id === link.share.id);
+      expect(row.status).toBe("expired");
+      expect(row.expires_at).toBeNull();
+      expect((await call(`/s/${link.share.slug}/manifest.json?key=${link.key}`)).status).toBe(404);
+    }
+    expect(rows.find((entry) => entry.id === good.share.id).status).toBe("active");
+    expect((await call(`/s/${good.share.slug}/manifest.json?key=${good.key}`)).status).toBe(200);
+  });
+});
+
+describe("revision 3: cron resumes stuck deletions", () => {
+  async function stuckDeletion(email) {
+    const session = await member(email);
+    const item = await uploaded(session.token);
+    const subscription = activePaddleSubscription(session.accountId);
+    const cancels = [];
+    const paddleClient = { async cancelSubscription(id) { cancels.push(id); } };
+    r2.failList = new Error("r2 down");
+    const failed = await call("/account", { method: "DELETE" }, session.token, { paddleClient });
+    r2.failList = null;
+    expect(failed.status).toBe(502);
+    expect(cancels).toEqual([subscription]);
+    expect(cloudRow(session.accountId).deleting_at).toBe(now);
+    return { ...session, item, subscription };
+  }
+
+  it("finishes a deletion left in deleting for over 24 hours: R2 emptied, then every row removed", async () => {
+    const stuck = await stuckDeletion("stuck-delete@example.com");
+    const bystander = await member("bystander@example.com");
+    const kept = await uploaded(bystander.token);
+    expect(r2.keysFor(stuck.accountId).length).toBeGreaterThan(0);
+
+    // Under 24 hours: left alone.
+    const early = await runScheduled(env, now + DAY - 1);
+    expect(early.deletions_resumed).toBe(0);
+    expect(count("accounts WHERE id = ?", stuck.accountId)).toBe(1);
+    expect(r2.keysFor(stuck.accountId).length).toBeGreaterThan(0);
+
+    const paddleCalls = vi.spyOn(paddle, "cancelSubscription");
+    const result = await runScheduled(env, now + DAY);
+    expect(result.deletions_resumed).toBe(1);
+    expect(result.failed).toBe(0);
+    expect(paddleCalls).not.toHaveBeenCalled();
+    expect(r2.keysFor(stuck.accountId)).toHaveLength(0);
+    for (const table of ["accounts WHERE id = ?", "cloud_items WHERE account_id = ?", "cloud_accounts WHERE account_id = ?",
+      "sessions WHERE account_id = ?", "subscriptions WHERE account_id = ?"]) {
+      expect(count(table, stuck.accountId)).toBe(0);
+    }
+    expect(count("deleted_paddle_subscriptions WHERE subscription_id = ?", stuck.subscription)).toBe(1);
+    expect(count("auth_codes WHERE email = ?", "stuck-delete@example.com")).toBe(0);
+    // Other accounts are untouched.
+    expect(r2.objects.has(`u/${bystander.accountId}/${kept.id}/original`)).toBe(true);
+    expect(count("cloud_items WHERE account_id = ?", bystander.accountId)).toBe(1);
+
+    const again = await runScheduled(env, now + DAY + 60);
+    expect(again.deletions_resumed).toBe(0);
+  });
+
+  it("keeps rows while any object is left, logs the failure, and finishes on a later run", async () => {
+    const stuck = await stuckDeletion("stuck-leftover@example.com");
+    const key = `u/${stuck.accountId}/${stuck.item.id}/original`;
+    r2.keepOnDelete = (candidate) => candidate === key;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = await runScheduled(env, now + 2 * DAY);
+    expect(first.deletions_resumed).toBe(0);
+    expect(first.failed).toBeGreaterThanOrEqual(1);
+    expect(errors.mock.calls.some(([line]) => String(line).includes("account_delete_resume_failed"))).toBe(true);
+    expect(count("accounts WHERE id = ?", stuck.accountId)).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", stuck.accountId)).toBe(1);
+    expect(cloudRow(stuck.accountId).deleting_at).not.toBeNull();
+
+    r2.keepOnDelete = null;
+    env.DB.failBatch = (statements) => statements.some((statement) => /DELETE FROM accounts/.test(statement.sql));
+    const second = await runScheduled(env, now + 2 * DAY + 60);
+    expect(second.deletions_resumed).toBe(0);
+    expect(r2.keysFor(stuck.accountId)).toHaveLength(0);
+    expect(count("accounts WHERE id = ?", stuck.accountId)).toBe(1);
+
+    env.DB.failBatch = null;
+    const third = await runScheduled(env, now + 2 * DAY + 120);
+    expect(third.deletions_resumed).toBe(1);
+    expect(count("accounts WHERE id = ?", stuck.accountId)).toBe(0);
+    expect(count("cloud_accounts WHERE account_id = ?", stuck.accountId)).toBe(0);
+  });
+
+  it("leaves stuck deletions alone without the R2 binding", async () => {
+    const stuck = await stuckDeletion("stuck-nobucket@example.com");
+    const result = await runScheduled({ ...env, SCROLL_CLOUD: undefined }, now + 2 * DAY);
+    expect(result.deletions_resumed).toBe(0);
+    expect(count("accounts WHERE id = ?", stuck.accountId)).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", stuck.accountId)).toBe(1);
+  });
+
+  it("finishes at most 10 per run, oldest first, inside the D1 budget", async () => {
+    const counted = countedEnv();
+    for (let i = 0; i < 12; i += 1) {
+      const id = `acct-del-${String(i).padStart(2, "0")}`;
+      rawLapsedAccount(id, now + 30 * DAY);
+      rawItem(id, `item-${i}`);
+      env.DB.prepare("INSERT INTO cloud_accounts (account_id, quota_bytes, updated_at, deleting_at) VALUES (?, NULL, ?, ?)")
+        .bind(id, START, START - (12 - i)).run();
+    }
+    const first = await runScheduled(counted.env, START + 2 * DAY);
+    expect(first.deletions_resumed).toBe(10);
+    expect(first.queries).toBe(counted.counter.n);
+    expect(first.queries).toBeLessThan(1000);
+    expect(count("accounts WHERE id LIKE 'acct-del-%'")).toBe(2);
+    expect(count("accounts WHERE id IN ('acct-del-10', 'acct-del-11')")).toBe(2);
+    const second = await runScheduled(env, START + 2 * DAY + 60);
+    expect(second.deletions_resumed).toBe(2);
+    expect(count("accounts WHERE id LIKE 'acct-del-%'")).toBe(0);
+    expect(r2.objects.size).toBe(0);
+  });
+});

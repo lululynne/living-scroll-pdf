@@ -23,6 +23,7 @@ import {
   downloadName,
   groupKey,
   isoOrNull,
+  shareExpired,
   liveShareItems,
   objectKey,
   publicApiOrigin,
@@ -497,7 +498,7 @@ async function exportAll(host: CloudHost, bucket: R2Bucket, accountId: string): 
 
 function shareStatus(row: SharePackageRow, access: CloudAccess, now: number): string {
   if (row.revoked_at !== null) return "revoked";
-  if (row.expires_at !== null && row.expires_at <= now) return "expired";
+  if (shareExpired(row.expires_at, now)) return "expired";
   if (row.expires_at === null && access.state !== "active") return "suspended";
   return "active";
 }
@@ -522,7 +523,9 @@ function sharePayload(row: SharePackageRow, itemCount: number, access: CloudAcce
 
 function expiryText(expiresAt: number | null): string {
   if (expiresAt === null) return "长期有效（会员在期内）";
-  return `有效期至 ${new Date(expiresAt * 1000).toISOString().replace("T", " ").slice(0, 16)} UTC`;
+  const iso = isoOrNull(expiresAt);
+  if (iso === null) return "已失效";
+  return `有效期至 ${iso.replace("T", " ").slice(0, 16)} UTC`;
 }
 
 export function shareCopyTexts(
@@ -575,7 +578,7 @@ async function createShare(request: Request, host: CloudHost, accountId: string,
   }
   const itemIds = [...new Set(rawIds as string[])];
   const expiresIn = body?.expires_in === undefined || body?.expires_in === null ? "7d" : body.expires_in;
-  if (typeof expiresIn !== "string" || !(expiresIn in SHARE_TTLS)) {
+  if (typeof expiresIn !== "string" || !Object.hasOwn(SHARE_TTLS, expiresIn)) {
     return host.json({ error: "invalid_expires_in", allowed: Object.keys(SHARE_TTLS) }, 400);
   }
   const db = host.env.DB;
@@ -652,6 +655,8 @@ export type MaintenanceResult = {
   failed: number;
   /** Pending uploads older than an hour that were cleaned up. */
   reclaimed: number;
+  /** Account deletions left in deleting for over 24 hours that this run finished. */
+  deletions_resumed: number;
   /** D1 statements this run used. */
   queries: number;
   /** True when the cursor reached the last account and starts over next run. */
@@ -664,6 +669,15 @@ const MAINTENANCE_QUERY_BUDGET = 900;
 /** Upper bound of D1 statements one account can use (a purge uses 12, 13 when it fails and releases). */
 const MAINTENANCE_ACCOUNT_COST = 16;
 const MAINTENANCE_CURSOR = "account_cursor";
+/** Stuck deletions finished per run, and the D1 statements one may use (lookups plus the row batch). */
+const DELETION_RESUME_PAGE = 10;
+const DELETION_RESUME_COST = 40;
+
+/** Finishes account deletions stuck in deleting since before olderThan. resume throws on failure. */
+export type DeletionResume = {
+  olderThan: number;
+  resume: (db: D1Database, bucket: R2Bucket, accountId: string, now: number) => Promise<void>;
+};
 
 /** Wraps a D1 binding and counts every statement run on it, batch members included. */
 export function countingD1(inner: D1Database): { db: D1Database; count: () => number } {
@@ -704,17 +718,38 @@ export async function runCloudMaintenance(
   now: number,
   membershipMany: MembershipBatchLookup,
   notifier: CloudNotifier,
+  deletions?: DeletionResume,
 ): Promise<MaintenanceResult> {
   const counter = countingD1(env.DB);
   const db = counter.db;
   const bucket = env.SCROLL_CLOUD;
-  const result: MaintenanceResult = { checked: 0, purged: 0, notices: 0, failed: 0, reclaimed: 0, queries: 0, wrapped: false };
+  const result: MaintenanceResult = {
+    checked: 0, purged: 0, notices: 0, failed: 0, reclaimed: 0, deletions_resumed: 0, queries: 0, wrapped: false,
+  };
   await db.prepare("DELETE FROM share_locks WHERE locked_until <= ?1 AND window_started_at <= ?2")
     .bind(now, now - SHARE_FAIL_WINDOW_SECONDS).run();
   if (bucket) {
     try { result.reclaimed = await reclaimPendingUploads(db, bucket, now); } catch (error) {
       result.failed += 1;
       console.error(JSON.stringify({ kind: "cloud_pending_reclaim_failed", error: String(error) }));
+    }
+  }
+  // Paddle was canceled before deleting_at was written, so only the R2 and D1 steps remain.
+  // Without a bucket the rows stay, as DELETE /account would refuse with 503.
+  if (bucket && deletions) {
+    const stuck = await db.prepare(
+      `SELECT account_id FROM cloud_accounts WHERE deleting_at IS NOT NULL AND deleting_at <= ?
+        ORDER BY deleting_at, account_id LIMIT ?`,
+    ).bind(deletions.olderThan, DELETION_RESUME_PAGE).all<{ account_id: string }>();
+    for (const { account_id: accountId } of stuck.results) {
+      if (counter.count() + DELETION_RESUME_COST > MAINTENANCE_QUERY_BUDGET / 2) break;
+      try {
+        await deletions.resume(db, bucket, accountId, now);
+        result.deletions_resumed += 1;
+      } catch (error) {
+        result.failed += 1;
+        console.error(JSON.stringify({ kind: "account_delete_resume_failed", account_id: accountId, error: String(error) }));
+      }
     }
   }
   const cursor = (await db.prepare("SELECT value FROM cloud_maintenance_state WHERE name = ?")

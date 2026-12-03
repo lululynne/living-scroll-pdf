@@ -141,6 +141,7 @@ export async function runScheduled(env: Env, now: number, services: WorkerServic
     now,
     (db, accountIds) => cloudMembershipMany(db, accountIds, now),
     services.cloudNotifier ?? new LogCloudNotifier(),
+    { olderThan: now - DELETION_RESUME_AFTER_SECONDS, resume: resumeAccountDeletion },
   );
 }
 
@@ -918,47 +919,82 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
       return json({ error: "account_delete_failed" }, 502, origin);
     }
   }
-  if (env.SCROLL_CLOUD) {
+  const finished = await finishAccountDeletion(env.DB, env.SCROLL_CLOUD, { id: accountId, email: session.account.email }, now);
+  if (!finished.ok) return json({ error: finished.error }, 502, origin);
+  return json({ ok: true, apple_subscription_active: finished.appleSubscriptionActive }, 200, origin);
+}
+
+type DeletionOutcome = { ok: true; appleSubscriptionActive: boolean } | { ok: false; error: "cloud_delete_failed" | "account_delete_failed" };
+
+/**
+ * The steps of account deletion after Paddle is canceled and the account is
+ * marked deleting: empty R2 and check the prefix, then remove every row in
+ * one D1 batch. Used by DELETE /account and by the cron that resumes
+ * deletions left in deleting for more than 24 hours. email is null when the
+ * accounts row is already gone; then only cloud rows remain to remove.
+ */
+async function finishAccountDeletion(
+  db: D1Database,
+  bucket: R2Bucket | undefined,
+  account: { id: string; email: string | null },
+  now: number,
+): Promise<DeletionOutcome> {
+  const accountId = account.id;
+  if (bucket) {
     try {
-      await purgeAccountObjects(env.SCROLL_CLOUD, accountId);
-      if (!(await accountPrefixEmpty(env.SCROLL_CLOUD, accountId))) throw new Error("objects left under the account prefix");
+      await purgeAccountObjects(bucket, accountId);
+      if (!(await accountPrefixEmpty(bucket, accountId))) throw new Error("objects left under the account prefix");
     } catch (error) {
       console.error(JSON.stringify({ kind: "account_delete_cloud_failed", error: String(error) }));
-      return json({ error: "cloud_delete_failed" }, 502, origin);
+      return { ok: false, error: "cloud_delete_failed" };
     }
   }
-  const tombstones = subscriptions.results.map((subscription) => env.DB.prepare(
-    `INSERT OR REPLACE INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at)
-     VALUES (?, ?, ?, ?)`,
-  ).bind(subscription.id, session.account.id, session.account.email, now));
-  const iosRows = await env.DB.prepare(
+  const email = account.email;
+  const subscriptions = email === null ? [] : (await db.prepare(
+    "SELECT id FROM subscriptions WHERE account_id = ? AND source = 'paddle'",
+  ).bind(accountId).all<{ id: string }>()).results;
+  const iosRows = email === null ? [] : (await db.prepare(
     `SELECT plan, member_until, original_transaction_id FROM entitlements
       WHERE account_id = ? AND platform = 'ios'`,
-  ).bind(session.account.id).all<{ plan: string; member_until: string | null; original_transaction_id: string | null }>();
-  const appleSubscriptionActive = iosRows.results.some((row) => row.plan === "member" && (untilSeconds(row.member_until) ?? 0) > now);
-  const appleTombstones = iosRows.results.flatMap((row) => row.original_transaction_id ? [env.DB.prepare(
+  ).bind(accountId).all<{ plan: string; member_until: string | null; original_transaction_id: string | null }>()).results;
+  const tombstones = subscriptions.map((subscription) => db.prepare(
+    `INSERT OR REPLACE INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(subscription.id, accountId, email, now));
+  const appleSubscriptionActive = iosRows.some((row) => row.plan === "member" && (untilSeconds(row.member_until) ?? 0) > now);
+  const appleTombstones = iosRows.flatMap((row) => row.original_transaction_id ? [db.prepare(
     `INSERT OR REPLACE INTO deleted_apple_transactions (original_transaction_id, account_id, email, deleted_at)
      VALUES (?, ?, ?, ?)`,
-  ).bind(row.original_transaction_id, session.account.id, session.account.email, now)] : []);
+  ).bind(row.original_transaction_id, accountId, email, now)] : []);
   const rowDeletes = [
     ...tombstones,
     ...appleTombstones,
-    ...cloudRowDeletes(env.DB, session.account.id),
-    env.DB.prepare("DELETE FROM entitlements WHERE account_id = ?").bind(session.account.id),
-    env.DB.prepare("DELETE FROM reconcile_events WHERE account_id = ?").bind(session.account.id),
-    env.DB.prepare("DELETE FROM usage_events WHERE account_id = ?").bind(session.account.id),
-    env.DB.prepare("DELETE FROM usage_daily WHERE account_id = ?").bind(session.account.id),
-    env.DB.prepare("DELETE FROM checkout_tickets WHERE account_id = ?").bind(session.account.id),
-    env.DB.prepare("DELETE FROM auth_codes WHERE email = ?").bind(session.account.email),
-    env.DB.prepare("DELETE FROM subscriptions WHERE account_id = ?").bind(session.account.id),
-    env.DB.prepare("DELETE FROM sessions WHERE account_id = ?").bind(session.account.id),
-    env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(session.account.id),
+    ...cloudRowDeletes(db, accountId),
+    db.prepare("DELETE FROM entitlements WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM reconcile_events WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM usage_events WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM usage_daily WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM checkout_tickets WHERE account_id = ?").bind(accountId),
+    ...(email === null ? [] : [db.prepare("DELETE FROM auth_codes WHERE email = ?").bind(email)]),
+    db.prepare("DELETE FROM subscriptions WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM sessions WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
   ];
-  try { await env.DB.batch(rowDeletes); } catch (error) {
+  try { await db.batch(rowDeletes); } catch (error) {
     console.error(JSON.stringify({ kind: "account_delete_rows_failed", error: String(error) }));
-    return json({ error: "account_delete_failed" }, 502, origin);
+    return { ok: false, error: "account_delete_failed" };
   }
-  return json({ ok: true, apple_subscription_active: appleSubscriptionActive }, 200, origin);
+  return { ok: true, appleSubscriptionActive };
+}
+
+/** Deletions left in deleting longer than this are finished by the cron. */
+const DELETION_RESUME_AFTER_SECONDS = 24 * 60 * 60;
+
+/** Cron hook: finishes one account stuck in deleting. Throws on failure so the run logs and skips it. */
+async function resumeAccountDeletion(db: D1Database, bucket: R2Bucket, accountId: string, now: number): Promise<void> {
+  const account = await db.prepare("SELECT email FROM accounts WHERE id = ?").bind(accountId).first<{ email: string }>();
+  const outcome = await finishAccountDeletion(db, bucket, { id: accountId, email: account?.email ?? null }, now);
+  if (!outcome.ok) throw new Error(outcome.error);
 }
 
 function untilSeconds(value: string | null | undefined): number | null {

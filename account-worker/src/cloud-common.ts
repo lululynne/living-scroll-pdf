@@ -85,8 +85,23 @@ export function accountPrefix(accountId: string): string {
   return `u/${accountId}/`;
 }
 
+/** Largest |seconds| a JavaScript Date can hold. */
+const MAX_DATE_SECONDS = 8.64e12;
+
+function usableSeconds(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_DATE_SECONDS;
+}
+
 export function isoOrNull(seconds: number | null | undefined): string | null {
-  return seconds === null || seconds === undefined ? null : new Date(seconds * 1000).toISOString();
+  // A bad value in a row (text, NaN, out of range) must not turn a whole list into a 500.
+  return usableSeconds(seconds) ? new Date(seconds * 1000).toISOString() : null;
+}
+
+/** True when a share's expiry has passed, or when the stored value is not a usable number. */
+export function shareExpired(expiresAt: unknown, now: number): boolean {
+  if (expiresAt === null || expiresAt === undefined) return false;
+  if (!usableSeconds(expiresAt)) return true;
+  return expiresAt <= now;
 }
 
 const EXTENSIONS: Record<CloudContentType, string[]> = {

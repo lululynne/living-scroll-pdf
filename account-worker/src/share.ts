@@ -15,6 +15,7 @@ import {
   downloadName,
   isImage,
   isoOrNull,
+  shareExpired,
   liveShareItems,
   normalizeShareKey,
   objectKey,
@@ -91,7 +92,7 @@ export async function loadLiveShare(host: ShareHost, slug: string): Promise<Shar
        FROM share_packages WHERE slug = ?`,
   ).bind(slug).first<SharePackageRow>();
   if (!row || row.revoked_at !== null) return null;
-  if (row.expires_at !== null && row.expires_at <= host.now) return null;
+  if (shareExpired(row.expires_at, host.now)) return null;
   const access = cloudAccessFrom(await host.membership(row.account_id), host.now);
   if (access.state === "none") return null;
   // "Never" links live only while the owner is a member; dated links also run during the grace period.
