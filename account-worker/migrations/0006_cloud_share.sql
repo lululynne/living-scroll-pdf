@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS share_items (
 CREATE INDEX IF NOT EXISTS share_items_item ON share_items(item_id);
 
 -- Wrong share keys, counted per slug and hashed IP. Ten inside ten minutes
--- locks the slug for fifteen minutes.
+-- locks that slug for that IP only, for fifteen minutes.
 CREATE TABLE IF NOT EXISTS share_key_failures (
   slug TEXT NOT NULL,
   ip_hash TEXT NOT NULL,
@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS share_key_failures (
 CREATE INDEX IF NOT EXISTS share_key_failures_slug_ip ON share_key_failures(slug, ip_hash, failed_at);
 
 CREATE TABLE IF NOT EXISTS share_locks (
-  slug TEXT PRIMARY KEY,
-  locked_until INTEGER NOT NULL
+  slug TEXT NOT NULL,
+  ip_hash TEXT NOT NULL,
+  locked_until INTEGER NOT NULL,
+  PRIMARY KEY (slug, ip_hash)
 );

@@ -3,7 +3,7 @@
 // AI clients send the key as ?key= or Authorization: Bearer and get JSON,
 // or call the two read-only MCP tools on /mcp.
 
-import { base64url, bearerToken, clientIp, constantTimeEqual, hashSecret, hmacSha256, redactSecrets } from "./crypto";
+import { base64url, bearerToken, constantTimeEqual, hashSecret, hmacSha256, redactSecrets } from "./crypto";
 import {
   SHARE_COOKIE_TTL_SECONDS,
   SHARE_FAIL_LIMIT,
@@ -98,17 +98,24 @@ export async function loadLiveShare(host: ShareHost, slug: string): Promise<Shar
   return row;
 }
 
+/** Only CF-Connecting-IP is trusted here; requests without it share one "unknown" bucket. */
+function shareClientIp(request: Request): string {
+  const ip = request.headers.get("CF-Connecting-IP")?.trim();
+  return ip ? ip : "unknown";
+}
+
 type KeyCheck = { ok: true } | { ok: false; locked: boolean; retryAfter: number };
 
 async function checkShareKey(host: ShareHost, request: Request, share: SharePackageRow, presented: string): Promise<KeyCheck> {
   const db = host.env.DB;
   const now = host.now;
-  const lock = await db.prepare("SELECT locked_until FROM share_locks WHERE slug = ? AND locked_until > ?")
-    .bind(share.slug, now).first<{ locked_until: number }>();
+  // Locks are per slug and IP: someone guessing from one address cannot lock everyone else out.
+  const ipHash = await hashSecret(`share-ip:${shareClientIp(request)}`, host.pepper);
+  const lock = await db.prepare("SELECT locked_until FROM share_locks WHERE slug = ? AND ip_hash = ? AND locked_until > ?")
+    .bind(share.slug, ipHash, now).first<{ locked_until: number }>();
   if (lock) return { ok: false, locked: true, retryAfter: lock.locked_until - now };
   const normalized = normalizeShareKey(presented).slice(0, 128);
   const computed = await hashSecret(`share:${normalized}`, host.pepper);
-  const ipHash = await hashSecret(`share-ip:${clientIp(request)}`, host.pepper);
   if (constantTimeEqual(encoder.encode(computed), encoder.encode(share.secret_hash))) {
     await db.prepare("DELETE FROM share_key_failures WHERE slug = ? AND ip_hash = ?").bind(share.slug, ipHash).run();
     return { ok: true };
@@ -120,9 +127,9 @@ async function checkShareKey(host: ShareHost, request: Request, share: SharePack
   ).bind(share.slug, ipHash, now - SHARE_FAIL_WINDOW_SECONDS).first<{ count: number }>();
   if (Number(recent?.count ?? 0) >= SHARE_FAIL_LIMIT) {
     await db.prepare(
-      `INSERT INTO share_locks (slug, locked_until) VALUES (?, ?)
-       ON CONFLICT(slug) DO UPDATE SET locked_until = excluded.locked_until`,
-    ).bind(share.slug, now + SHARE_LOCK_SECONDS).run();
+      `INSERT INTO share_locks (slug, ip_hash, locked_until) VALUES (?, ?, ?)
+       ON CONFLICT(slug, ip_hash) DO UPDATE SET locked_until = excluded.locked_until`,
+    ).bind(share.slug, ipHash, now + SHARE_LOCK_SECONDS).run();
     logShare("share_locked", share.slug, [presented]);
     return { ok: false, locked: true, retryAfter: SHARE_LOCK_SECONDS };
   }
@@ -507,7 +514,7 @@ export async function handleMcp(request: Request, host: ShareHost): Promise<Resp
         const check = await checkShareKey(host, request, share, secret);
         if (!check.ok) {
           return toolError(rpc.id, check.locked
-            ? `Too many wrong keys. This link is locked; try again in ${check.retryAfter} seconds.`
+            ? `Too many wrong keys from this address. This link is locked for it; try again in ${check.retryAfter} seconds.`
             : "The key is wrong.");
         }
         const items = await liveShareItems(host.env.DB, share.id);

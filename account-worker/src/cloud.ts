@@ -455,7 +455,8 @@ export function shareCopyTexts(
     `分享链接：${url}`,
     `密钥：${key}`,
     `取法：能用 MCP 就连 ${mcpUrl} ，调用 get_share_manifest(url_or_slug="${url}", key="${key}") 拿到清单，再用 get_share_item(url_or_slug, key, item_id) 逐个读取；`,
-    `不能用 MCP 就直接打开 manifest 链接 ${manifestUrl}?key=${key} （能带请求头的客户端请改用 Authorization: Bearer ${key}）。`,
+    `不能用 MCP 时：能带请求头的客户端，建议 GET ${manifestUrl} 并带请求头 Authorization: Bearer ${key}（密钥不会出现在网址里）；`,
+    `只能打开网址的，再用 ${manifestUrl}?key=${key} 。`,
     `manifest 是 JSON，先 GET 它，再按每个条目的 download_url 下载原文件。`,
     `${expiryText(expiresAt)}。`,
   ].join("\n");

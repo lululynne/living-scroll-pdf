@@ -495,6 +495,8 @@ describe("share packages", () => {
     expect(created.copy_for_ai).toContain(`${API}/mcp`);
     expect(created.copy_for_ai).toContain(`${API}/s/${created.share.slug}/manifest.json?key=${created.key}`);
     expect(created.copy_for_ai).toContain("能用 MCP 就连");
+    expect(created.copy_for_ai).toContain(`建议 GET ${API}/s/${created.share.slug}/manifest.json 并带请求头 Authorization: Bearer ${created.key}`);
+    expect(created.copy_for_ai).toContain("只能打开网址的，再用");
 
     const row = env.DB.prepare("SELECT * FROM share_packages WHERE id = ?").bind(created.share.id).first();
     expect(JSON.stringify(row)).not.toContain(created.key);
@@ -591,35 +593,64 @@ describe("share packages", () => {
     expect(new Set(html).size).toBe(1);
   });
 
-  it("locks a slug for 15 minutes after 10 wrong keys from one IP in 10 minutes", async () => {
+  it("locks only the slug+IP for 15 minutes after 10 wrong keys from that IP in 10 minutes", async () => {
     const { token } = await member();
     const item = await uploaded(token);
     const link = await share(token, [item.id]);
     const from = (ip, key) => call(`/s/${link.share.slug}/manifest.json`, { headers: { authorization: `Bearer ${key}`, "cf-connecting-ip": ip } });
+    const A = "198.51.100.7";
+    const B = "203.0.113.9";
     for (let i = 1; i <= 9; i += 1) {
-      const response = await from("198.51.100.7", `wrongwrongwrong${i}`);
+      const response = await from(A, `wrongwrongwrong${i}`);
       expect(response.status).toBe(401);
       expect((await response.json()).error).toBe("invalid_key");
     }
-    const tenth = await from("198.51.100.7", "wrongwrongwrong10");
+    const tenth = await from(A, "wrongwrongwrong10");
     expect(tenth.status).toBe(429);
     expect(tenth.headers.get("retry-after")).toBe("900");
-    // The slug is locked, even for the right key and from another IP.
-    expect((await from("198.51.100.7", link.key)).status).toBe(429);
-    expect((await from("203.0.113.9", link.key)).status).toBe(429);
-    const mcp = await mcpCall("tools/call", { name: "get_share_manifest", arguments: { url_or_slug: link.url, key: link.key } });
-    expect(mcp.result.isError).toBe(true);
-    expect(mcp.result.content[0].text).toContain("locked");
+    // While A is locked, A is refused even with the right key.
+    const lockedRight = await from(A, link.key);
+    expect(lockedRight.status).toBe(429);
+    expect((await lockedRight.json()).error).toBe("share_locked");
+    // B with the right key still gets in, and B's wrong keys are counted on their own.
+    expect((await from(B, link.key)).status).toBe(200);
+    expect((await from(B, "wrongwrongwrongb")).status).toBe(401);
+    // MCP from A is locked too; MCP from B is not.
+    const mcpA = await mcpCall("tools/call", { name: "get_share_manifest", arguments: { url_or_slug: link.url, key: link.key } }, { "cf-connecting-ip": A });
+    expect(mcpA.result.isError).toBe(true);
+    expect(mcpA.result.content[0].text).toContain("locked");
+    const mcpB = await mcpCall("tools/call", { name: "get_share_manifest", arguments: { url_or_slug: link.url, key: link.key } }, { "cf-connecting-ip": B });
+    expect(mcpB.result.isError).toBeFalsy();
+    // The lock on another slug does not spill over either.
+    const other = await share(token, [item.id]);
+    expect((await call(`/s/${other.share.slug}/manifest.json`, { headers: { authorization: `Bearer ${other.key}`, "cf-connecting-ip": A } })).status).toBe(200);
+    // Expiry: still locked one second before, open at 15 minutes.
     now += 15 * 60 - 1;
-    expect((await from("198.51.100.7", link.key)).status).toBe(429);
+    expect((await from(A, link.key)).status).toBe(429);
     now += 1;
-    expect((await from("198.51.100.7", link.key)).status).toBe(200);
+    expect((await from(A, link.key)).status).toBe(200);
 
     // Failures spread past the 10 minute window do not lock.
     for (let i = 0; i < 9; i += 1) await from("192.0.2.1", "wrongwrongwrongxx");
     now += 10 * 60 + 1;
     expect((await from("192.0.2.1", "wrongwrongwrongxx")).status).toBe(401);
     expect((await from("192.0.2.1", link.key)).status).toBe(200);
+  });
+
+  it("buckets share key failures by CF-Connecting-IP only, with one 'unknown' bucket when it is missing", async () => {
+    const { token } = await member();
+    const item = await uploaded(token);
+    const link = await share(token, [item.id]);
+    const get = (headers) => call(`/s/${link.share.slug}/manifest.json`, { headers });
+    // No CF-Connecting-IP: X-Forwarded-For is ignored, so these all land in "unknown".
+    for (let i = 1; i <= 10; i += 1) {
+      const response = await get({ authorization: `Bearer wrongwrongwrong${i}`, "x-forwarded-for": `10.0.0.${i}` });
+      expect(response.status).toBe(i < 10 ? 401 : 429);
+    }
+    expect((await get({ authorization: `Bearer ${link.key}` })).status).toBe(429);
+    expect((await get({ authorization: `Bearer ${link.key}`, "x-forwarded-for": "10.9.9.9" })).status).toBe(429);
+    // A real CF-Connecting-IP is a different bucket.
+    expect((await get({ authorization: `Bearer ${link.key}`, "cf-connecting-ip": "198.51.100.20" })).status).toBe(200);
   });
 
   it("lets people unlock with the key once and then browse with a short signed cookie", async () => {
