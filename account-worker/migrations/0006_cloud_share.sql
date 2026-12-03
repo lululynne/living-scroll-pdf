@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS share_locks (
 -- When Paddle confirmed the cancel of a tombstoned subscription (the cancel call
 -- succeeded, or Paddle reported it canceled). NULL means not confirmed yet: a
 -- webhook for that subscription retries the cancel instead of skipping it.
--- Tombstones written before this column were written only after their cancel
--- succeeded (the deletion stopped on any failed cancel), so they count as confirmed.
+-- Tombstones written before this column stay NULL: an older deletion could
+-- tombstone a subscription without canceling it (a local period already over),
+-- so the cron asks Paddle to cancel each one and confirms only on success.
 ALTER TABLE deleted_paddle_subscriptions ADD COLUMN cancel_confirmed_at INTEGER;
-UPDATE deleted_paddle_subscriptions SET cancel_confirmed_at = deleted_at WHERE cancel_confirmed_at IS NULL;

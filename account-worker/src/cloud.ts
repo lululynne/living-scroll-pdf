@@ -254,8 +254,19 @@ async function uploadItem(
     if (!ended) { try { await reader.cancel(); } catch { /* discarded */ } }
     return frozen(host);
   }
+  // After a failed delete the key is recorded again under a new version. A cron
+  // reclaim that read the row (and found no object) before the bytes landed then
+  // deletes nothing, so the row stays for a later reclaim.
+  const recordKeyAgain = async (): Promise<void> => {
+    try {
+      await db.prepare(
+        `INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(item_id) DO UPDATE SET version = pending_uploads.version + 1, created_at = excluded.created_at`,
+      ).bind(itemId, accountId, key, host.now).run();
+    } catch { /* nothing left to record it with */ }
+  };
   const dropUpload = async (): Promise<void> => {
-    try { await bucket.delete(key); } catch { /* the cron retries from pending_uploads */ return; }
+    try { await bucket.delete(key); } catch { await recordKeyAgain(); return; }
     try { await db.prepare("DELETE FROM pending_uploads WHERE item_id = ?").bind(itemId).run(); } catch { /* reclaimed later */ }
   };
   // Workers exposes DigestStream on crypto; the WebWorker lib type does not list it.
@@ -362,14 +373,7 @@ async function uploadItem(
       // The cron reclaim has taken (or already removed) the pending row. Drop the object here too.
       // If that fails, record the key again. Raising version voids a reclaim that read the row
       // before the object landed, so its delete leaves the row for a later reclaim.
-      try { await bucket.delete(key); } catch {
-        try {
-          await db.prepare(
-            `INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT(item_id) DO UPDATE SET version = pending_uploads.version + 1, created_at = excluded.created_at`,
-          ).bind(itemId, accountId, key, host.now).run();
-        } catch { /* nothing left to record it with */ }
-      }
+      try { await bucket.delete(key); } catch { await recordKeyAgain(); }
       return host.json({ error: "cloud_upload_expired" }, 409);
     }
     // The pending row stays until the object is confirmed gone, so a failed delete is retried by the cron.

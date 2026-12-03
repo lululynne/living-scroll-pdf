@@ -19,7 +19,6 @@ import {
   eventId,
   firstPriceId,
   occurredAtSeconds,
-  paddleCancelSettled,
   periodEndsAt,
   planForPrice,
   priceIdOf,
@@ -65,6 +64,7 @@ const SUPPORTED_PADDLE_EVENTS = new Set([
   "subscription.created",
   "subscription.updated",
   "subscription.activated",
+  "subscription.trialing",
   "subscription.canceled",
   "subscription.past_due",
   "subscription.paused",
@@ -744,12 +744,11 @@ async function applyPaddleMembership(
   services: WorkerServices,
 ): Promise<boolean> {
   const priceId = firstPriceId(data);
-  const plan = planForPrice(env, priceId);
-  if (!plan) {
-    await logWebhook(env.DB, eventID, "unknown_price", JSON.stringify({ eventType, priceId }), now);
-    return true;
-  }
   const subscriptionId = stringValue(data.subscription_id) || stringValue(data.id) || `transaction:${stringValue(data.id)}`;
+  // Cancels come first, from what ties the subscription to a deleted account:
+  // its tombstone, then the account the checkout named. Email fallback and the
+  // price check only follow, so neither can hand an old subscription to a new
+  // account registered with the same email.
   const deleted = await env.DB.prepare(
     "SELECT account_id, cancel_confirmed_at FROM deleted_paddle_subscriptions WHERE subscription_id = ?",
   ).bind(subscriptionId).first<{ account_id: string; cancel_confirmed_at: number | null }>();
@@ -758,7 +757,21 @@ async function applyPaddleMembership(
       // The account is gone but Paddle never confirmed this cancel: try again.
       return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, deleted.account_id, now);
     }
+    if (eventKeepsBilling(eventType, data)) {
+      return recheckConfirmedTombstone(env, services, eventID, eventType, data, subscriptionId, deleted.account_id, now);
+    }
     await logWebhook(env.DB, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now);
+    return true;
+  }
+  const claimed = customAccountId(data);
+  if (claimed && !(await accountById(env.DB, claimed))) {
+    // The checkout named an account that no longer exists: it was deleted
+    // (account ids exist only from sign-in on, and a checkout needs a session).
+    return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, claimed, now);
+  }
+  const plan = planForPrice(env, priceId);
+  if (!plan) {
+    await logWebhook(env.DB, eventID, "unknown_price", JSON.stringify({ eventType, priceId }), now);
     return true;
   }
   const existingSubscription = await env.DB.prepare(
@@ -777,12 +790,14 @@ async function applyPaddleMembership(
   const account = await findAccount(env.DB, subscriptionId, existingSubscription?.account_id ?? null,
                                     verifiedCustomAccountId, email, customerId);
   if (!account) {
-    // The checkout named an account that no longer exists: it was deleted
-    // (account ids exist only from sign-in on, and a checkout needs a session).
-    // Nothing can be bound, so the subscription is canceled.
-    const claimed = customAccountId(data);
-    if (claimed && !(await accountById(env.DB, claimed))) {
-      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, claimed, now);
+    // A subscription of this product (its price matched) that no account has
+    // and no account could take: no subscription row, no named account, and no
+    // account under its email at all. It is tombstoned unconfirmed first, so a
+    // failed cancel (503) is retried by Paddle and by the cron. Without an
+    // email (customer lookup failed) nothing is known yet: 503, no cancel.
+    if (!existingSubscription && !claimed && email && !(await accountEmailTaken(env.DB, email))) {
+      await writePaddleTombstones(env.DB, "", email, [subscriptionId], now, false);
+      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, "", now);
     }
     await logWebhook(env.DB, eventID, "account_not_found", JSON.stringify({ eventType, email, subscriptionId }), now);
     return false;
@@ -907,27 +922,73 @@ async function cancelForDeletingAccount(
        current_period_ends_at = excluded.current_period_ends_at,
        updated_at = excluded.updated_at`,
   ).bind(subscriptionId, account.id, customerId ?? account.paddle_customer_id, priceId, status, endsAt, occurred, now, eventID).run();
-  if (!eventReportsCanceled(eventType, data)) {
-    try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
-      await logWebhook(env.DB, eventID, "deleting_account_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
-      return false;
-    }
+  // Only Paddle's cancel answer (or its live read) confirms; the event's own
+  // scheduled_change may be older than a later undo.
+  try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
+    await logWebhook(env.DB, eventID, "deleting_account_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
+    return false;
   }
   await writePaddleTombstones(env.DB, account.id, account.email, [subscriptionId], now, true);
   await logWebhook(env.DB, eventID, "deleting_account_subscription_canceled", JSON.stringify({ eventType, subscriptionId }), now);
   return true;
 }
 
-/** A subscription event whose own payload says Paddle has it canceled or scheduled to cancel. */
-function eventReportsCanceled(eventType: string, data: Record<string, unknown>): boolean {
-  return eventType.startsWith("subscription.") && paddleCancelSettled(data);
+/**
+ * An event saying the subscription can still bill: a completed transaction, or
+ * a subscription in active, trialing or past_due (whatever scheduled_change it
+ * carries, which may predate an undo).
+ */
+function eventKeepsBilling(eventType: string, data: Record<string, unknown>): boolean {
+  if (eventType.startsWith("transaction.")) return true;
+  const status = stringValue(data.status) || eventType.slice("subscription.".length);
+  return status === "active" || status === "trialing" || status === "past_due";
+}
+
+/**
+ * A confirmed tombstone met an event that can still bill. Paddle is asked live:
+ * canceled, scheduled to cancel or gone leaves it as it is. Otherwise the
+ * scheduled cancel was undone, so the tombstone is queued again (unconfirmed,
+ * for the cron) and canceled now. A failed read or cancel answers 503.
+ */
+async function recheckConfirmedTombstone(
+  env: Env,
+  services: WorkerServices,
+  eventID: string,
+  eventType: string,
+  data: Record<string, unknown>,
+  subscriptionId: string,
+  accountId: string,
+  now: number,
+): Promise<boolean> {
+  const client = paddleClientFor(env, services);
+  let settled: boolean;
+  try {
+    settled = client.cancelSettled ? await client.cancelSettled(subscriptionId) : false;
+  } catch (error) {
+    await logWebhook(env.DB, eventID, "deleted_subscription_recheck_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
+    return false;
+  }
+  if (settled) {
+    await logWebhook(env.DB, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now);
+    return true;
+  }
+  await env.DB.prepare("UPDATE deleted_paddle_subscriptions SET cancel_confirmed_at = NULL WHERE subscription_id = ?")
+    .bind(subscriptionId).run();
+  await logWebhook(env.DB, eventID, "deleted_subscription_requeued", JSON.stringify({ eventType, subscriptionId }), now);
+  return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, accountId, now);
+}
+
+async function accountEmailTaken(db: D1Database, email: string): Promise<boolean> {
+  return (await db.prepare("SELECT 1 AS taken FROM accounts WHERE email = ?").bind(email).first()) !== null;
 }
 
 /**
  * A Paddle event for a subscription no existing account can take: its account
- * was deleted (tombstone without a confirmed cancel, or a checkout naming an
- * account that is gone). Paddle is asked to cancel; only a confirmed cancel
- * writes cancel_confirmed_at. A failed cancel answers 503 so Paddle retries.
+ * was deleted (unconfirmed tombstone, a checkout naming an account that is
+ * gone, or a confirmed tombstone whose cancel Paddle undid), or this product's
+ * subscription has no account under its email. Paddle is asked to cancel; only
+ * its answer writes cancel_confirmed_at. A failed cancel answers 503 so Paddle
+ * retries; an unconfirmed tombstone is also retried by the cron.
  */
 async function cancelOrphanSubscription(
   env: Env,
@@ -939,11 +1000,9 @@ async function cancelOrphanSubscription(
   accountId: string,
   now: number,
 ): Promise<boolean> {
-  if (!eventReportsCanceled(eventType, data)) {
-    try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
-      await logWebhook(env.DB, eventID, "orphan_subscription_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
-      return false;
-    }
+  try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
+    await logWebhook(env.DB, eventID, "orphan_subscription_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
+    return false;
   }
   await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, true);
   await logWebhook(env.DB, eventID, "orphan_subscription_canceled", JSON.stringify({ eventType, subscriptionId }), now);
