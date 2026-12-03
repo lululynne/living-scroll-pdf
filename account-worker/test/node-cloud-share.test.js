@@ -73,9 +73,10 @@ class LocalD1 {
 }
 
 class FakeR2 {
-  constructor() { this.objects = new Map(); this.failGet = null; this.failList = null; this.onPut = null; this.keepOnDelete = null; this.failDeleteFor = null; }
+  constructor() { this.objects = new Map(); this.beforePut = null; this.failGet = null; this.failList = null; this.onPut = null; this.keepOnDelete = null; this.failDeleteFor = null; }
   async put(key, value, options = {}) {
     const bytes = new Uint8Array(await new Response(value).arrayBuffer());
+    if (this.beforePut) await this.beforePut(key);
     this.objects.set(key, { bytes, httpMetadata: options.httpMetadata ?? {} });
     if (this.onPut) await this.onPut(key);
     return { key, size: bytes.length };
@@ -91,6 +92,10 @@ class FakeR2 {
       get body() { return new Response(object.bytes.slice()).body; },
       async arrayBuffer() { return object.bytes.slice().buffer; },
     };
+  }
+  async head(key) {
+    const object = this.objects.get(key);
+    return object ? { key, size: object.bytes.length } : null;
   }
   async delete(keys) {
     for (const key of [].concat(keys)) {
@@ -153,6 +158,7 @@ beforeEach(() => {
   r2.failGet = null;
   r2.failList = null;
   r2.onPut = null;
+  r2.beforePut = null;
   r2.keepOnDelete = null;
   r2.failDeleteFor = null;
   env.DB.failBatch = null;
@@ -1190,16 +1196,17 @@ describe("revision 2: cron claims", () => {
     expect(cloudRow(lapsed.accountId).purge_claimed_at).toBeNull();
   });
 
-  it("deletes no row when the claim is released after the scope was read", async () => {
+  it("deletes nothing when the claim is released between the claim and the start mark", async () => {
     const lapsed = await lapsedWithItem("released@example.com");
     now = lapsed.graceEnds + 1;
-    const hooked = hookedEnv((sql) => sql.includes("UNION ALL SELECT item_id, object_key"), () => {
+    const hooked = hookedEnv((sql) => sql.includes("RETURNING purge_started_at"), () => {
       env.DB.prepare("UPDATE cloud_accounts SET purge_claimed_at = NULL WHERE account_id = ?").bind(lapsed.accountId).run();
     });
     expect((await runScheduled(hooked, now)).purged).toBe(0);
     expect(r2.keysFor(lapsed.accountId)).toHaveLength(1);
     expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(1);
     expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(1);
+    expect(cloudRow(lapsed.accountId).purge_started_at).toBeNull();
   });
 
   it("leaves an account alone while another run holds a fresh claim, and takes over one older than 30 minutes", async () => {
@@ -1380,6 +1387,7 @@ describe("revision 2: share keys, pages, and zips", () => {
     const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8")
       .split("\n").filter((line) => !line.trim().startsWith("//")).join("\n"));
     expect(config.observability.logs.invocation_logs).toBe(false);
+    expect(config.observability.redact_query_string).toBe(true);
   });
 });
 
@@ -1529,5 +1537,375 @@ describe("revision 3: cron resumes stuck deletions", () => {
     expect(second.deletions_resumed).toBe(2);
     expect(count("accounts WHERE id LIKE 'acct-del-%'")).toBe(0);
     expect(r2.objects.size).toBe(0);
+  });
+});
+
+// ---- revision 4 ----
+
+function markDeleting(accountId, at = now) {
+  env.DB.prepare(
+    `INSERT INTO cloud_accounts (account_id, quota_bytes, updated_at, deleting_at) VALUES (?, NULL, ?, ?)
+     ON CONFLICT(account_id) DO UPDATE SET deleting_at = excluded.deleting_at`,
+  ).bind(accountId, at, at).run();
+}
+
+async function paddleSubscriptionCreated(email, subscriptionId, eventId, services = {}) {
+  const payload = JSON.stringify({
+    event_id: eventId,
+    event_type: "subscription.created",
+    occurred_at: new Date(now * 1000).toISOString(),
+    data: {
+      id: subscriptionId, status: "active", customer_id: `ctm_${subscriptionId}`, customer: { email },
+      items: [{ price: { id: "pri_test_monthly" } }],
+      current_billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+    },
+  });
+  return call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await paddleSignature(payload) }, body: payload }, undefined, services);
+}
+
+function trackingPaddle({ fail = () => false } = {}) {
+  const canceled = [];
+  return {
+    canceled,
+    async cancelSubscription(id) { if (fail(id)) throw new Error("paddle down"); canceled.push(id); },
+    async getCustomerEmail() { return null; },
+    async createPortal() { return "https://example.invalid/portal"; },
+  };
+}
+
+describe("revision 4: billing while the account is deleting", () => {
+  it("answers checkout, checkout redeem, and Apple transactions with 409 account_deleting", async () => {
+    const { token, accountId } = await login("deleting-billing@example.com");
+    const early = await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token);
+    expect(early.status).toBe(200);
+    const { ticket } = await early.json();
+    markDeleting(accountId);
+
+    const checkout = await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "yearly" }) }, token);
+    expect(checkout.status).toBe(409);
+    expect((await checkout.json()).error).toBe("account_deleting");
+    const redeem = await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket }) });
+    expect(redeem.status).toBe(409);
+    expect((await redeem.json()).error).toBe("account_deleting");
+    expect(count("checkout_tickets WHERE account_id = ? AND used_at IS NOT NULL", accountId)).toBe(0);
+    const apple = await call("/apple/transactions", { method: "POST", body: JSON.stringify({ signed_transaction: "x" }) }, token);
+    expect(apple.status).toBe(409);
+    expect((await apple.json()).error).toBe("account_deleting");
+    expect(count("entitlements WHERE account_id = ? AND platform = 'ios'", accountId)).toBe(0);
+  });
+
+  it("cancels a new subscription a Paddle webhook links to a deleting account, and writes a tombstone", async () => {
+    const { accountId } = await login("deleting-webhook@example.com");
+    markDeleting(accountId);
+    const client = trackingPaddle();
+    const response = await paddleSubscriptionCreated("deleting-webhook@example.com", "sub_late", "evt_late", { paddleClient: client });
+    expect(response.status).toBe(200);
+    expect(client.canceled).toEqual(["sub_late"]);
+    expect(count("deleted_paddle_subscriptions WHERE subscription_id = 'sub_late' AND account_id = ?", accountId)).toBe(1);
+    // No membership is granted to the account being deleted.
+    const account = env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(accountId).first();
+    expect(account.plan).not.toBe("member");
+    expect(count("entitlements WHERE account_id = ? AND plan = 'member'", accountId)).toBe(0);
+  });
+
+  it("answers 503 when that cancel fails, keeps the subscription row, and the next attempt cancels it", async () => {
+    const { accountId } = await login("deleting-webhook-fail@example.com");
+    markDeleting(accountId);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const down = trackingPaddle({ fail: () => true });
+    const failed = await paddleSubscriptionCreated("deleting-webhook-fail@example.com", "sub_late2", "evt_late2", { paddleClient: down });
+    expect(failed.status).toBe(503);
+    expect(count("subscriptions WHERE id = 'sub_late2' AND account_id = ?", accountId)).toBe(1);
+    expect(count("deleted_paddle_subscriptions WHERE subscription_id = 'sub_late2'")).toBe(0);
+    const up = trackingPaddle();
+    expect((await paddleSubscriptionCreated("deleting-webhook-fail@example.com", "sub_late2", "evt_late2", { paddleClient: up })).status).toBe(200);
+    expect(up.canceled).toEqual(["sub_late2"]);
+    expect(count("deleted_paddle_subscriptions WHERE subscription_id = 'sub_late2'")).toBe(1);
+  });
+
+  it("cancels again on every resume: a subscription that arrived after deletion started is canceled before any row goes", async () => {
+    const { token, accountId } = await member("late-sub@example.com");
+    await uploaded(token);
+    const first = activePaddleSubscription(accountId, "sub_first");
+    const client = trackingPaddle();
+    r2.failList = new Error("r2 down");
+    expect((await call("/account", { method: "DELETE" }, token, { paddleClient: client })).status).toBe(502);
+    r2.failList = null;
+    expect(client.canceled).toEqual([first]);
+    // A second subscription lands while the account is in deleting (e.g. a checkout already in flight).
+    activePaddleSubscription(accountId, "sub_second");
+
+    // The interface retry cancels it; a failed cancel stops before R2 and D1.
+    const down = trackingPaddle({ fail: () => true });
+    const blocked = await call("/account", { method: "DELETE" }, token, { paddleClient: down });
+    expect(blocked.status).toBe(502);
+    expect((await blocked.json()).error).toBe("subscription_cancel_failed");
+    expect(count("accounts WHERE id = ?", accountId)).toBe(1);
+    expect(r2.keysFor(accountId).length).toBeGreaterThan(0);
+
+    // The cron after 24 hours: failing Paddle keeps everything, a working one finishes.
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stuck = await runScheduled(env, now + DAY, { paddleClient: down });
+    expect(stuck.deletions_resumed).toBe(0);
+    expect(errors.mock.calls.some(([line]) => String(line).includes("account_delete_resume_failed"))).toBe(true);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(1);
+    const cron = trackingPaddle();
+    const done = await runScheduled(env, now + DAY + 60, { paddleClient: cron });
+    expect(done.deletions_resumed).toBe(1);
+    expect(cron.canceled).toEqual(["sub_second"]);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+    expect(count("deleted_paddle_subscriptions WHERE subscription_id IN ('sub_first', 'sub_second')")).toBe(2);
+  });
+});
+
+describe("revision 4: in-flight uploads outlive account deletion", () => {
+  it("upload paused, account deleted (200), bytes land, compensation fails, R2 recovers, the cron reclaims the object", async () => {
+    const { token, accountId } = await member("inflight@example.com");
+    let release;
+    let paused;
+    const reachedPut = new Promise((resolve) => { paused = resolve; });
+    r2.beforePut = () => { paused(); return new Promise((resolve) => { release = resolve; }); };
+    const uploading = upload(token, png());
+    await reachedPut;
+    r2.beforePut = null;
+
+    const deleted = await call("/account", { method: "DELETE" }, token);
+    expect(deleted.status).toBe(200);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+    expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
+
+    r2.failDeleteFor = `u/${accountId}/`;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    release();
+    const response = await uploading;
+    expect(response.status).toBe(409);
+    expect(r2.keysFor(accountId)).toHaveLength(1);
+    expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(0);
+
+    // R2 still failing: the cron keeps the pending row.
+    const failedRun = await runScheduled(env, now + 3600);
+    expect(failedRun.reclaimed).toBe(0);
+    expect(errors.mock.calls.some(([line]) => String(line).includes("cloud_pending_object_delete_failed"))).toBe(true);
+    expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
+
+    r2.failDeleteFor = null;
+    const run = await runScheduled(env, now + 3660);
+    expect(run.reclaimed).toBe(1);
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("pending_uploads")).toBe(0);
+  });
+
+  it("keeps pending rows through the account deletion batch and the cleanup batch", async () => {
+    const { token, accountId } = await member("pending-kept@example.com");
+    env.DB.prepare("INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)")
+      .bind("p1", accountId, `u/${accountId}/p1/original`, now).run();
+    expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
+    expect(count("pending_uploads WHERE item_id = 'p1'")).toBe(1);
+
+    const lapsed = await member("pending-kept-lapsed@example.com", START + DAY);
+    await uploaded(lapsed.token);
+    now = START + 32 * DAY;
+    const p2 = `u/${lapsed.accountId}/p2/original`;
+    r2.objects.set(p2, { bytes: new Uint8Array([1]), httpMetadata: {} });
+    env.DB.prepare("INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)")
+      .bind("p2", lapsed.accountId, p2, now).run();
+    expect((await runScheduled(env, now)).purged).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
+    expect(r2.objects.has(p2)).toBe(false);
+    // The cleanup batch left the row; once old enough the reclaim sees the object gone and drops it.
+    expect(count("pending_uploads WHERE item_id = 'p2'")).toBe(1);
+    expect((await runScheduled(env, now + 3600)).reclaimed).toBe(1);
+    expect(count("pending_uploads WHERE item_id = 'p2'")).toBe(0);
+  });
+});
+
+describe("revision 4: renewal racing a started cleanup", () => {
+  async function lapsedWithShare(email) {
+    const session = await member(email, START + DAY);
+    const item = await uploaded(session.token);
+    const link = await share(session.token, [item.id], { expires_in: "30d" });
+    return { ...session, item, link, graceEnds: START + DAY + 30 * DAY };
+  }
+
+  async function renewByPaddle(accountId, eventId) {
+    const subscription = activePaddleSubscription(accountId, `sub_${eventId}`);
+    const payload = JSON.stringify({
+      event_id: eventId,
+      event_type: "transaction.completed",
+      occurred_at: new Date((now + 1) * 1000).toISOString(),
+      data: {
+        id: `txn_${eventId}`, subscription_id: subscription, customer_id: "ctm_renew",
+        items: [{ price: { id: "pri_test_monthly" } }],
+        billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+      },
+    });
+    const response = await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await paddleSignature(payload) }, body: payload });
+    expect(response.status).toBe(200);
+  }
+
+  it("a renewal during the R2 deletes does not stop the purge: no leftover rows, the share link is 404", async () => {
+    const lapsed = await lapsedWithShare("renew-during-delete@example.com");
+    now = lapsed.graceEnds + 1;
+    let renewed = false;
+    const bucket = Object.create(r2);
+    bucket.delete = async (keys) => {
+      if (!renewed) {
+        renewed = true;
+        await renewByPaddle(lapsed.accountId, "evt_mid_purge");
+        expect((await call("/me", {}, lapsed.token)).status).toBe(200);
+        expect(cloudRow(lapsed.accountId).purge_claimed_at).toBe(now);
+      }
+      return r2.delete(keys);
+    };
+    const result = await runScheduled({ ...env, SCROLL_CLOUD: bucket }, now);
+    expect(renewed).toBe(true);
+    expect(result.purged).toBe(1);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    const list = await call("/cloud/items", {}, lapsed.token);
+    expect(list.status).toBe(200);
+    expect((await list.json()).items).toEqual([]);
+    expect(count("share_items")).toBe(0);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(0);
+    expect((await call(`/s/${lapsed.link.share.slug}/manifest.json`, { headers: { Authorization: `Bearer ${lapsed.link.key}` } })).status).toBe(404);
+    expect(cloudRow(lapsed.accountId).purge_started_at).toBeNull();
+    // Renewed and empty: uploads work again.
+    expect((await upload(lapsed.token, png())).status).toBe(201);
+  });
+
+  it("a purge that fails after the start keeps writes frozen and finishes on the next run, even after renewal", async () => {
+    const lapsed = await lapsedWithShare("resume-started@example.com");
+    now = lapsed.graceEnds + 1;
+    r2.failDeleteFor = `u/${lapsed.accountId}/`;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = await runScheduled(env, now);
+    expect(first.purged).toBe(0);
+    expect(cloudRow(lapsed.accountId).purge_started_at).toBe(now);
+    expect(cloudRow(lapsed.accountId).purge_claimed_at).toBeNull();
+    r2.failDeleteFor = null;
+
+    makeDesktopMember(lapsed.accountId, now + 30 * DAY);
+    expect((await call("/me", {}, lapsed.token)).status).toBe(200);
+    expect(cloudRow(lapsed.accountId).purge_started_at).toBe(now);
+    const blocked = await upload(lapsed.token, png());
+    expect(blocked.status).toBe(409);
+    expect((await call("/cloud/shares", { method: "POST", body: JSON.stringify({ item_ids: [lapsed.item.id] }) }, lapsed.token)).status).toBe(409);
+
+    now += 60;
+    const second = await runScheduled(env, now);
+    expect(second.purged).toBe(1);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(0);
+    expect(cloudRow(lapsed.accountId).purge_started_at).toBeNull();
+  });
+});
+
+describe("revision 4: one migration from an empty database", () => {
+  it("applies 0001–0006 to an empty database with the final cloud structure, and nothing is dropped", () => {
+    const names = readdirSync(new URL("../migrations", import.meta.url)).filter((name) => name.endsWith(".sql")).sort();
+    expect(names.at(-1)).toBe("0006_cloud_share.sql");
+    expect(names.some((name) => name.startsWith("0007"))).toBe(false);
+    const sql = readFileSync(new URL("../migrations/0006_cloud_share.sql", import.meta.url), "utf8");
+    expect(/\bDROP\b/i.test(sql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n"))).toBe(false);
+    const fresh = new DatabaseSync(":memory:");
+    for (const name of names) fresh.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"));
+    const columns = (table) => fresh.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name);
+    expect(columns("cloud_accounts")).toEqual(expect.arrayContaining(["deleting_at", "purge_claimed_at", "purge_started_at"]));
+    expect(columns("pending_uploads")).toEqual(["item_id", "account_id", "object_key", "created_at", "reclaim_started_at"]);
+    expect(columns("share_locks")).toEqual(["slug", "ip_hash", "locked_until", "fail_count", "window_started_at"]);
+    const lockKey = fresh.prepare("PRAGMA table_info(share_locks)").all().filter((column) => column.pk > 0).map((column) => column.name);
+    expect(lockKey).toEqual(["slug", "ip_hash"]);
+    expect(columns("cloud_maintenance_state")).toEqual(["name", "value", "updated_at"]);
+    expect(fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'share_key_failures'").get()).toBeUndefined();
+  });
+});
+
+describe("revision 4: upload booking and share creation races", () => {
+  it("a booking that loses the quota race keeps its pending row while the object delete fails, and the cron finishes it", async () => {
+    const { token, accountId } = await member("quota-race@example.com");
+    r2.onPut = async () => {
+      setQuota(accountId, 10);
+      r2.failDeleteFor = `u/${accountId}/`;
+    };
+    const response = await upload(token, png());
+    expect(response.status).toBe(413);
+    expect(r2.keysFor(accountId)).toHaveLength(1);
+    expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(0);
+    r2.onPut = null;
+    r2.failDeleteFor = null;
+    expect((await runScheduled(env, now + 3600)).reclaimed).toBe(1);
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("pending_uploads")).toBe(0);
+  });
+
+  it("refuses with 409 a booking whose pending row the reclaim took or removed during the put, and drops the object", async () => {
+    const { token, accountId } = await member("reclaim-race@example.com");
+    r2.onPut = async () => {
+      env.DB.prepare("UPDATE pending_uploads SET reclaim_started_at = ? WHERE account_id = ?").bind(now, accountId).run();
+    };
+    const taken = await upload(token, png());
+    expect(taken.status).toBe(409);
+    expect((await taken.json()).error).toBe("cloud_upload_expired");
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(0);
+    env.DB.prepare("DELETE FROM pending_uploads").run();
+
+    r2.onPut = async () => { env.DB.prepare("DELETE FROM pending_uploads WHERE account_id = ?").bind(accountId).run(); };
+    const removed = await upload(token, png());
+    expect(removed.status).toBe(409);
+    expect((await removed.json()).error).toBe("cloud_upload_expired");
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(0);
+  });
+
+  it("checks deleting again inside the share batch: a share racing the deletion mark gets 409 and writes nothing", async () => {
+    const { token, accountId } = await member("share-race@example.com");
+    const item = await uploaded(token);
+    const hooked = hookedEnv((sql) => sql.startsWith("SELECT id, title FROM cloud_items"), () => markDeleting(accountId));
+    const response = await handleRequest(
+      request("/cloud/shares", { method: "POST", body: JSON.stringify({ item_ids: [item.id] }) }, token), hooked, () => now, { emailSender, paddleClient: paddle },
+    );
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe("cloud_account_frozen");
+    expect(count("share_packages")).toBe(0);
+    expect(count("share_items")).toBe(0);
+  });
+});
+
+describe("revision 4: MCP request checks", () => {
+  async function rawMcp(body, headers = {}) {
+    const response = await call("/mcp", { method: "POST", body: JSON.stringify(body), headers: { accept: "application/json, text/event-stream", ...headers } });
+    return { status: response.status, body: response.status === 202 ? null : await response.json() };
+  }
+
+  it("refuses a request without an id or with an id that is not a string or number", async () => {
+    for (const id of [undefined, null, { a: 1 }, true, [1]]) {
+      const { status, body } = await rawMcp({ jsonrpc: "2.0", id, method: "tools/list" });
+      expect(status).toBe(400);
+      expect(body.error.code).toBe(-32600);
+      expect(body.id).toBeNull();
+    }
+    expect((await rawMcp({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
+    const ok = await rawMcp({ jsonrpc: "2.0", id: "abc", method: "ping" });
+    expect(ok.status).toBe(200);
+    expect(ok.body.id).toBe("abc");
+  });
+
+  it("requires protocolVersion on initialize and refuses an unknown MCP-Protocol-Version header", async () => {
+    for (const params of [{}, { protocolVersion: 20250618 }, { protocolVersion: "" }]) {
+      const { status, body } = await rawMcp({ jsonrpc: "2.0", id: 1, method: "initialize", params });
+      expect(status).toBe(200);
+      expect(body.error.code).toBe(-32602);
+    }
+    const unknown = await rawMcp({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "1999-01-01" } });
+    expect(unknown.body.result.protocolVersion).toBe("2025-06-18");
+    const badHeader = await rawMcp({ jsonrpc: "2.0", id: 3, method: "tools/list" }, { "MCP-Protocol-Version": "1999-01-01" });
+    expect(badHeader.status).toBe(400);
+    expect(badHeader.body.error.code).toBe(-32600);
+    const goodHeader = await rawMcp({ jsonrpc: "2.0", id: 4, method: "tools/list" }, { "MCP-Protocol-Version": "2025-03-26" });
+    expect(goodHeader.status).toBe(200);
+    expect(goodHeader.body.result.tools).toHaveLength(2);
   });
 });

@@ -7,9 +7,11 @@
   "workers_dev": false,
   // Invocation logs record the full request URL, which for the ?key= share
   // door would include the key. console output stays on (and is redacted).
+  // redact_query_string also strips query strings from URLs in logs and traces.
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,
+    "redact_query_string": true,
     "logs": {
       "invocation_logs": false
     }

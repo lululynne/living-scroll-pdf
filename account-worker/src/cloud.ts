@@ -325,7 +325,8 @@ async function uploadItem(
   const title = cleanTitle(url.searchParams.get("title"), "未命名");
   const now = host.now;
   // Book the real byte count in one statement so two parallel uploads cannot both pass the quota.
-  // The same statement refuses a frozen or already removed account; the pending row goes in the same batch.
+  // The same statement refuses a frozen or already removed account, and an upload whose pending row
+  // is gone or taken by the cron reclaim. The pending row is removed in the same batch, only when booked.
   let inserted: D1Result;
   try {
     [inserted] = await db.batch([
@@ -334,12 +335,13 @@ async function uploadItem(
          SELECT ?3, ?1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
           WHERE NOT ${CLOUD_FROZEN_SQL}
             AND EXISTS (SELECT 1 FROM accounts WHERE id = ?1)
+            AND EXISTS (SELECT 1 FROM pending_uploads WHERE item_id = ?3 AND reclaim_started_at IS NULL)
             AND (SELECT COALESCE(SUM(bytes), 0) FROM cloud_items WHERE account_id = ?1 AND deleted_at IS NULL) + ?5
                 <= COALESCE((SELECT quota_bytes FROM cloud_accounts WHERE account_id = ?1), ?12)`,
       ).bind(
         accountId, staleClaim, itemId, title, total, sha256, crc32Final(crc), contentType, width, height, now, CLOUD_DEFAULT_QUOTA_BYTES,
       ),
-      db.prepare("DELETE FROM pending_uploads WHERE item_id = ?").bind(itemId),
+      db.prepare("DELETE FROM pending_uploads WHERE item_id = ?1 AND EXISTS (SELECT 1 FROM cloud_items WHERE id = ?1)").bind(itemId),
     ]);
   } catch (error) {
     // Unknown outcome. Drop the object only when D1 shows the row was not booked; otherwise the cron decides.
@@ -351,8 +353,18 @@ async function uploadItem(
     return host.json({ error: "cloud_upload_failed" }, 500);
   }
   if ((inserted.meta.changes ?? 0) !== 1) {
-    try { await bucket.delete(key); } catch { /* pending row is gone; the account purge removes the prefix */ }
-    if (await cloudWritesFrozen(db, accountId, host.now)) return frozen(host);
+    const state = await db.prepare(
+      `SELECT (SELECT reclaim_started_at IS NULL FROM pending_uploads WHERE item_id = ?2) AS ours,
+              EXISTS (SELECT 1 FROM accounts WHERE id = ?1) AS account`,
+    ).bind(accountId, itemId).first<{ ours: number | null; account: number }>();
+    if (Number(state?.ours ?? 0) !== 1) {
+      // The cron reclaim has taken (or already removed) the pending row. It owns that row; drop the object here too.
+      try { await bucket.delete(key); } catch { /* the reclaim deletes it */ }
+      return host.json({ error: "cloud_upload_expired" }, 409);
+    }
+    // The pending row stays until the object is confirmed gone, so a failed delete is retried by the cron.
+    await dropUpload();
+    if (Number(state?.account ?? 0) !== 1 || await cloudWritesFrozen(db, accountId, host.now)) return frozen(host);
     return quotaExceeded(host, await usageOf(db, accountId), total);
   }
   const row: CloudItemRow = {
@@ -597,14 +609,17 @@ async function createShare(request: Request, host: CloudHost, accountId: string,
   const slug = base32(randomBytes(SHARE_SLUG_BYTES));
   const key = base32(randomBytes(SHARE_SECRET_BYTES));
   const secretHash = await hashSecret(`share:${key}`, host.pepper);
-  await db.batch([
+  // Checked again inside the batch: deletion or a purge may have started since the check at the top.
+  const [created] = await db.batch([
     db.prepare(
       `INSERT INTO share_packages (id, account_id, slug, secret_hash, title, include_summary, expires_at, created_at, access_count)
-       VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0)`,
-    ).bind(id, accountId, slug, secretHash, title, expiresAt, now),
-    ...itemIds.map((itemId, sort) => db.prepare("INSERT INTO share_items (package_id, item_id, sort) VALUES (?, ?, ?)")
-      .bind(id, itemId, sort)),
+       SELECT ?3, ?1, ?4, ?5, ?6, 0, ?7, ?8, 0 WHERE NOT ${CLOUD_FROZEN_SQL}`,
+    ).bind(accountId, now - PURGE_CLAIM_STALE_SECONDS, id, slug, secretHash, title, expiresAt, now),
+    ...itemIds.map((itemId, sort) => db.prepare(
+      "INSERT INTO share_items (package_id, item_id, sort) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM share_packages WHERE id = ?1)",
+    ).bind(id, itemId, sort)),
   ]);
+  if ((created.meta.changes ?? 0) !== 1) return frozen(host);
   const row: SharePackageRow = {
     id, account_id: accountId, slug, secret_hash: secretHash, title, include_summary: 0, expires_at: expiresAt,
     revoked_at: null, created_at: now, last_access_at: null, access_count: 0,
@@ -760,28 +775,32 @@ export async function runCloudMaintenance(
        SELECT account_id FROM cloud_items
        UNION SELECT account_id FROM share_packages
        UNION SELECT account_id FROM pending_uploads
-       UNION SELECT account_id FROM cloud_accounts WHERE purge_claimed_at IS NOT NULL
+       UNION SELECT account_id FROM cloud_accounts WHERE purge_claimed_at IS NOT NULL OR purge_started_at IS NOT NULL
      ) WHERE account_id > ? ORDER BY account_id LIMIT ?`,
   ).bind(cursor, MAINTENANCE_PAGE).all<{ account_id: string }>();
   const ids = page.results.map((row) => row.account_id);
   const memberships = ids.length > 0 ? await membershipMany(db, ids) : new Map();
-  type Marks = { account_id: string; notice_grace_ends_at: number | null; notice_7d_at: number | null; notice_1d_at: number | null; purge_claimed_at: number | null };
+  type Marks = {
+    account_id: string; notice_grace_ends_at: number | null; notice_7d_at: number | null; notice_1d_at: number | null;
+    purge_claimed_at: number | null; purge_started_at: number | null;
+  };
   const marks = new Map<string, Marks>();
   for (const part of chunks(ids, 50)) {
     const rows = await db.prepare(
-      `SELECT account_id, notice_grace_ends_at, notice_7d_at, notice_1d_at, purge_claimed_at
+      `SELECT account_id, notice_grace_ends_at, notice_7d_at, notice_1d_at, purge_claimed_at, purge_started_at
          FROM cloud_accounts WHERE account_id IN (${part.map(() => "?").join(", ")})`,
     ).bind(...part).all<Marks>();
     for (const row of rows.results) marks.set(row.account_id, row);
   }
   const activeWithMarks = ids.filter((id) => {
     const mark = marks.get(id);
-    return memberships.get(id)?.active && mark && (mark.notice_grace_ends_at !== null || mark.purge_claimed_at !== null);
+    return memberships.get(id)?.active && mark && mark.purge_started_at === null
+      && (mark.notice_grace_ends_at !== null || mark.purge_claimed_at !== null);
   });
   for (const part of chunks(activeWithMarks, 50)) {
     await db.prepare(
       `UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL, purge_claimed_at = NULL, updated_at = ?
-        WHERE account_id IN (${part.map(() => "?").join(", ")})`,
+        WHERE purge_started_at IS NULL AND account_id IN (${part.map(() => "?").join(", ")})`,
     ).bind(now, ...part).run();
   }
 
@@ -793,6 +812,11 @@ export async function runCloudMaintenance(
     result.checked += 1;
     try {
       const snapshot = memberships.get(accountId) ?? null;
+      // A purge that already started deleting objects is finished whatever the membership is now.
+      if (marks.get(accountId)?.purge_started_at != null) {
+        if (bucket && await purgeLapsedAccount(db, bucket, accountId, now, membershipMany)) result.purged += 1;
+        continue;
+      }
       // No account row: only orphaned pending uploads, which the reclaim above handles.
       if (!snapshot) continue;
       const access = cloudAccessFrom(snapshot, now);
@@ -852,29 +876,56 @@ export async function runCloudMaintenance(
   return result;
 }
 
-/** Pending uploads older than an hour: drop the object unless its cloud_items row exists, then the row. */
+/**
+ * Pending uploads older than an hour, whether or not the account still exists.
+ * Each row is first taken (reclaim_started_at), which makes a late booking of
+ * that upload fail. A booked item keeps its object. Otherwise the object is
+ * deleted and the row goes only once R2 confirms the object is absent; a
+ * failed delete keeps the row for the next run.
+ */
 async function reclaimPendingUploads(db: D1Database, bucket: R2Bucket, now: number): Promise<number> {
+  const cutoff = now - PENDING_UPLOAD_TTL_SECONDS;
   const rows = await db.prepare(
     "SELECT item_id, object_key FROM pending_uploads WHERE created_at <= ? ORDER BY created_at LIMIT 100",
-  ).bind(now - PENDING_UPLOAD_TTL_SECONDS).all<{ item_id: string; object_key: string }>();
+  ).bind(cutoff).all<{ item_id: string; object_key: string }>();
   if (rows.results.length === 0) return 0;
-  const booked = new Set<string>();
   const ids = rows.results.map((row) => row.item_id);
+  for (const part of chunks(ids, 50)) {
+    await db.prepare(
+      `UPDATE pending_uploads SET reclaim_started_at = COALESCE(reclaim_started_at, ?)
+        WHERE created_at <= ? AND item_id IN (${part.map(() => "?").join(", ")})`,
+    ).bind(now, cutoff, ...part).run();
+  }
+  const booked = new Set<string>();
   for (const part of chunks(ids, 50)) {
     const found = await db.prepare(`SELECT id FROM cloud_items WHERE id IN (${part.map(() => "?").join(", ")})`)
       .bind(...part).all<{ id: string }>();
     for (const row of found.results) booked.add(row.id);
   }
-  await deleteObjects(bucket, rows.results.filter((row) => !booked.has(row.item_id)).map((row) => row.object_key));
-  for (const part of chunks(ids, 50)) {
+  const done: string[] = [];
+  for (const row of rows.results) {
+    if (booked.has(row.item_id)) { done.push(row.item_id); continue; }
+    try {
+      await bucket.delete(row.object_key);
+      if (await bucket.head(row.object_key)) throw new Error("object still present after delete");
+      done.push(row.item_id);
+    } catch (error) {
+      console.error(JSON.stringify({ kind: "cloud_pending_object_delete_failed", item_id: row.item_id, error: String(error) }));
+    }
+  }
+  for (const part of chunks(done, 50)) {
     await db.prepare(`DELETE FROM pending_uploads WHERE item_id IN (${part.map(() => "?").join(", ")})`).bind(...part).run();
   }
-  return rows.results.length;
+  return done.length;
 }
 
 /**
- * Claim, check again, delete within the claim. Renewal paths clear
- * purge_claimed_at, so every D1 delete is guarded by the claim still being held.
+ * Claim, check again, mark the start, delete within the claim. Renewal paths
+ * clear purge_claimed_at only while purge_started_at is NULL, so once the
+ * start is written (under the claim, right before the first R2 delete) the
+ * purge always runs to the end: R2 objects, then the rows of every item in
+ * scope and every share of the account, in one batch. A failure after the
+ * start releases the claim but keeps the start; the next run resumes it.
  */
 async function purgeLapsedAccount(
   db: D1Database,
@@ -886,15 +937,16 @@ async function purgeLapsedAccount(
   const claim = await db.prepare(
     `INSERT INTO cloud_accounts (account_id, quota_bytes, updated_at, purge_claimed_at) VALUES (?1, NULL, ?2, ?2)
      ON CONFLICT(account_id) DO UPDATE SET purge_claimed_at = excluded.purge_claimed_at, updated_at = excluded.updated_at
-      WHERE cloud_accounts.purge_claimed_at IS NULL OR cloud_accounts.purge_claimed_at <= ?3`,
-  ).bind(accountId, now, now - PURGE_CLAIM_STALE_SECONDS).run();
-  if ((claim.meta.changes ?? 0) !== 1) return false;
+      WHERE cloud_accounts.purge_claimed_at IS NULL OR cloud_accounts.purge_claimed_at <= ?3
+     RETURNING purge_started_at`,
+  ).bind(accountId, now, now - PURGE_CLAIM_STALE_SECONDS).first<{ purge_started_at: number | null }>();
+  if (!claim) return false;
   const release = () => db.prepare("UPDATE cloud_accounts SET purge_claimed_at = NULL WHERE account_id = ? AND purge_claimed_at = ?")
     .bind(accountId, now).run();
   try {
-    return await purgeClaimed(db, bucket, accountId, now, membershipMany, release);
+    return await purgeClaimed(db, bucket, accountId, now, claim.purge_started_at ?? null, membershipMany, release);
   } catch (error) {
-    // Nothing in D1 was removed yet (the row batch is last), so let the next run retry at once.
+    // Before the start nothing was removed; after it, purge_started_at stays and the next run resumes.
     try { await release(); } catch { /* the claim goes stale after 30 minutes */ }
     throw error;
   }
@@ -905,38 +957,48 @@ async function purgeClaimed(
   bucket: R2Bucket,
   accountId: string,
   now: number,
+  startedAt: number | null,
   membershipMany: MembershipBatchLookup,
   release: () => Promise<D1Result>,
 ): Promise<boolean> {
-  const fresh = cloudAccessFrom((await membershipMany(db, [accountId])).get(accountId) ?? null, now);
-  if (fresh.state !== "none") {
-    await release();
-    return false;
+  let scopeAt = startedAt;
+  if (scopeAt === null) {
+    const fresh = cloudAccessFrom((await membershipMany(db, [accountId])).get(accountId) ?? null, now);
+    if (fresh.state !== "none") {
+      await release();
+      return false;
+    }
+    // The point of no return. Written only while this run still holds the claim (a renewal clears it before this).
+    const started = await db.prepare(
+      "UPDATE cloud_accounts SET purge_started_at = ?2 WHERE account_id = ?1 AND purge_claimed_at = ?2 AND purge_started_at IS NULL",
+    ).bind(accountId, now).run();
+    if ((started.meta.changes ?? 0) !== 1) return false;
+    scopeAt = now;
   }
-  // Scope: what was booked at claim time. Nothing newer can be booked while the claim holds.
+  // Scope: what was booked before the start. Nothing newer can be booked while purge_started_at is set.
   const scope = await db.prepare(
     `SELECT id AS item_id, NULL AS object_key FROM cloud_items WHERE account_id = ?1 AND created_at <= ?2
      UNION ALL SELECT item_id, object_key FROM pending_uploads WHERE account_id = ?1 AND created_at <= ?2`,
-  ).bind(accountId, now).all<{ item_id: string; object_key: string | null }>();
+  ).bind(accountId, scopeAt).all<{ item_id: string; object_key: string | null }>();
   const keys = scope.results.flatMap((row) => row.object_key
     ? [row.object_key]
     : [objectKey(accountId, row.item_id, "original"), objectKey(accountId, row.item_id, "thumb")]);
-  const held = await db.prepare("SELECT 1 AS held FROM cloud_accounts WHERE account_id = ? AND purge_claimed_at = ?")
-    .bind(accountId, now).first();
-  if (!held) return false;
   await deleteObjects(bucket, keys);
+  // pending_uploads rows stay: the reclaim drops each once its object is confirmed gone.
   const guard = "EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ?1 AND purge_claimed_at = ?2)";
   const statements = [
-    `DELETE FROM share_items WHERE package_id IN (SELECT id FROM share_packages WHERE account_id = ?1) AND ${guard}`,
-    `DELETE FROM share_items WHERE item_id IN (SELECT id FROM cloud_items WHERE account_id = ?1 AND created_at <= ?2) AND ${guard}`,
-    `DELETE FROM share_locks WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?1) AND ${guard}`,
-    `DELETE FROM share_packages WHERE account_id = ?1 AND ${guard}`,
-    `DELETE FROM cloud_items WHERE account_id = ?1 AND created_at <= ?2 AND ${guard}`,
-    `DELETE FROM pending_uploads WHERE account_id = ?1 AND created_at <= ?2 AND ${guard}`,
-    `UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL,
-            purge_claimed_at = NULL, updated_at = ?2
-      WHERE account_id = ?1 AND purge_claimed_at = ?2`,
-  ].map((sql) => db.prepare(sql).bind(accountId, now));
+    db.prepare(`DELETE FROM share_items WHERE package_id IN (SELECT id FROM share_packages WHERE account_id = ?1) AND ${guard}`)
+      .bind(accountId, now),
+    db.prepare(`DELETE FROM share_items WHERE item_id IN (SELECT id FROM cloud_items WHERE account_id = ?1 AND created_at <= ?3) AND ${guard}`)
+      .bind(accountId, now, scopeAt),
+    db.prepare(`DELETE FROM share_locks WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?1) AND ${guard}`)
+      .bind(accountId, now),
+    db.prepare(`DELETE FROM share_packages WHERE account_id = ?1 AND ${guard}`).bind(accountId, now),
+    db.prepare(`DELETE FROM cloud_items WHERE account_id = ?1 AND created_at <= ?3 AND ${guard}`).bind(accountId, now, scopeAt),
+    db.prepare(`UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL,
+            purge_claimed_at = NULL, purge_started_at = NULL, updated_at = ?2
+      WHERE account_id = ?1 AND purge_claimed_at = ?2`).bind(accountId, now),
+  ];
   const results = await db.batch(statements);
   return (results.at(-1)?.meta.changes ?? 0) === 1;
 }

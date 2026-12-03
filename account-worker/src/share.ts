@@ -553,15 +553,27 @@ export async function handleMcp(request: Request, host: ShareHost): Promise<Resp
   try { message = JSON.parse(text); } catch { return rpcError(null, -32700, "Parse error", 400); }
   if (Array.isArray(message)) return rpcError(null, -32600, "Batch requests are not supported", 400);
   const rpc = (message && typeof message === "object" ? message : {}) as JsonRpcRequest;
-  if (rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string") return rpcError(rpc.id, -32600, "Invalid request", 400);
-  // Notifications and responses from the client get 202 with no body.
-  if (rpc.id === undefined || rpc.id === null) return new Response(null, { status: 202, headers: PUBLIC_HEADERS });
+  const validId = typeof rpc.id === "string" || (typeof rpc.id === "number" && Number.isFinite(rpc.id));
+  // An id of the wrong type is not echoed back; JSON-RPC answers such errors with id null.
+  if (rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string") return rpcError(validId ? rpc.id : null, -32600, "Invalid request", 400);
+  // Notifications (no id) get 202 with no body. MCP requests need a string or number id, never null.
+  if (rpc.id === undefined && rpc.method.startsWith("notifications/")) return new Response(null, { status: 202, headers: PUBLIC_HEADERS });
+  if (!validId) return rpcError(null, -32600, "Invalid request: id must be a string or a number", 400);
+  // After initialize, MCP clients send the negotiated version in this header. An unknown one is refused.
+  const versionHeader = request.headers.get("mcp-protocol-version");
+  if (versionHeader !== null && !MCP_PROTOCOL_VERSIONS.includes(versionHeader.trim())) {
+    return rpcError(rpc.id, -32600, `Unsupported MCP-Protocol-Version. Supported: ${MCP_PROTOCOL_VERSIONS.join(", ")}`, 400);
+  }
   const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<string, unknown>;
   let secret: string | null = null;
   try {
     switch (rpc.method) {
       case "initialize": {
-        const asked = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+        if (typeof params.protocolVersion !== "string" || params.protocolVersion.trim() === "") {
+          return rpcError(rpc.id, -32602, "Invalid params: protocolVersion (string) is required");
+        }
+        // An unsupported version gets the latest one we support; the client decides whether to go on.
+        const asked = params.protocolVersion;
         return rpcResult(rpc.id, {
           protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },

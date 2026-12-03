@@ -164,7 +164,10 @@ export function normalizeShareKey(value: string): string {
   return value.trim().toLowerCase().replace(/[\s-]/g, "").replace(/0/g, "o").replace(/1/g, "l").replace(/8/g, "b");
 }
 
-/** D1 statements that remove every cloud and share row of an account. R2 objects are removed separately. */
+/**
+ * D1 statements that remove every cloud and share row of an account. R2 objects are removed separately.
+ * pending_uploads stay: an upload may still be in flight, and the cron drops each row only after its object is gone.
+ */
 export function cloudRowDeletes(db: D1Database, accountId: string): D1PreparedStatement[] {
   return [
     db.prepare("DELETE FROM share_items WHERE package_id IN (SELECT id FROM share_packages WHERE account_id = ?)").bind(accountId),
@@ -172,18 +175,18 @@ export function cloudRowDeletes(db: D1Database, accountId: string): D1PreparedSt
     db.prepare("DELETE FROM share_locks WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?)").bind(accountId),
     db.prepare("DELETE FROM share_packages WHERE account_id = ?").bind(accountId),
     db.prepare("DELETE FROM cloud_items WHERE account_id = ?").bind(accountId),
-    db.prepare("DELETE FROM pending_uploads WHERE account_id = ?").bind(accountId),
     db.prepare("DELETE FROM cloud_accounts WHERE account_id = ?").bind(accountId),
   ];
 }
 
 /**
  * SQL that is true while cloud writes for account ?1 must be refused:
- * account deletion has started, or a fresh cron purge claim holds it.
+ * account deletion has started, a fresh cron purge claim holds it, or a purge
+ * has started deleting objects (it runs to the end, so nothing new may be booked).
  * ?2 is the oldest purge_claimed_at that still counts (now - 30 minutes).
  */
 export const CLOUD_FROZEN_SQL = `EXISTS (SELECT 1 FROM cloud_accounts
-   WHERE account_id = ?1 AND (deleting_at IS NOT NULL OR purge_claimed_at > ?2))`;
+   WHERE account_id = ?1 AND (deleting_at IS NOT NULL OR purge_claimed_at > ?2 OR purge_started_at IS NOT NULL))`;
 
 export async function cloudWritesFrozen(db: D1Database, accountId: string, now: number): Promise<boolean> {
   const row = await db.prepare(`SELECT ${CLOUD_FROZEN_SQL} AS frozen`)
@@ -191,10 +194,22 @@ export async function cloudWritesFrozen(db: D1Database, accountId: string, now: 
   return Number(row?.frozen ?? 0) === 1;
 }
 
-/** Renewal or restored membership: drop any cron purge claim so the cleanup stops. */
+/**
+ * Renewal or restored membership: drop a cron purge claim so the cleanup stops.
+ * A purge that has started deleting objects (purge_started_at) is not stopped:
+ * the grace period is over, and stopping halfway would leave rows without files.
+ */
 export async function releasePurgeClaim(db: D1Database, accountId: string): Promise<void> {
-  await db.prepare("UPDATE cloud_accounts SET purge_claimed_at = NULL WHERE account_id = ? AND purge_claimed_at IS NOT NULL")
+  await db.prepare(`UPDATE cloud_accounts SET purge_claimed_at = NULL
+     WHERE account_id = ? AND purge_claimed_at IS NOT NULL AND purge_started_at IS NULL`)
     .bind(accountId).run();
+}
+
+/** True once DELETE /account has started for this account. */
+export async function accountDeleting(db: D1Database, accountId: string): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS deleting FROM cloud_accounts WHERE account_id = ? AND deleting_at IS NOT NULL")
+    .bind(accountId).first();
+  return Boolean(row);
 }
 
 /** Deletes the given R2 keys, 1000 per call. */

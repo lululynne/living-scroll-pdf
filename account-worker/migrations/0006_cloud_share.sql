@@ -1,6 +1,8 @@
 -- Member cloud space and private share links.
 -- Objects live in R2 (binding SCROLL_CLOUD) under u/<account_id>/<item_id>/<original|thumb>.
--- This migration only adds tables. Existing tables and columns are not touched.
+-- This migration only adds tables. Existing tables and columns are not touched,
+-- and nothing is dropped. It holds the final structure of the cloud space
+-- (an earlier 0007 was folded in before any environment applied either file).
 -- All *_at columns are unix seconds, like the rest of this schema.
 
 CREATE TABLE IF NOT EXISTS cloud_items (
@@ -30,7 +32,17 @@ CREATE TABLE IF NOT EXISTS cloud_accounts (
   notice_grace_ends_at INTEGER,
   notice_7d_at INTEGER,
   notice_1d_at INTEGER,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  -- DELETE /account has started. From then on every cloud write and every new
+  -- purchase is refused. Cleared only by the final batch that removes the account.
+  deleting_at INTEGER,
+  -- The cron has claimed this account for cleanup after the grace period.
+  -- Renewal paths set it back to NULL while purge_started_at is NULL.
+  -- Older than 30 minutes = stale.
+  purge_claimed_at INTEGER,
+  -- Written under the claim right before the first R2 delete. From then on the
+  -- purge runs to the end (renewal no longer stops it) and cloud writes stay frozen.
+  purge_started_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS share_packages (
@@ -58,19 +70,38 @@ CREATE TABLE IF NOT EXISTS share_items (
 
 CREATE INDEX IF NOT EXISTS share_items_item ON share_items(item_id);
 
--- Wrong share keys, counted per slug and hashed IP. Ten inside ten minutes
--- locks that slug for that IP only, for fifteen minutes.
-CREATE TABLE IF NOT EXISTS share_key_failures (
-  slug TEXT NOT NULL,
-  ip_hash TEXT NOT NULL,
-  failed_at INTEGER NOT NULL
+-- An upload in flight. Written before the R2 put and removed in the same
+-- batch that books the cloud_items row. Account deletion and cleanup leave
+-- these rows alone: the cron removes a row only after its object is gone.
+-- reclaim_started_at: the cron has taken the row; a booking that sees it set
+-- is refused, so a reclaimed object is never booked.
+-- No foreign key: a row must outlive a deleted account so its object is still found.
+CREATE TABLE IF NOT EXISTS pending_uploads (
+  item_id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  reclaim_started_at INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS share_key_failures_slug_ip ON share_key_failures(slug, ip_hash, failed_at);
+CREATE INDEX IF NOT EXISTS pending_uploads_account ON pending_uploads(account_id);
+CREATE INDEX IF NOT EXISTS pending_uploads_created ON pending_uploads(created_at);
 
+-- Small key/value state for the cron (the account_id cursor).
+CREATE TABLE IF NOT EXISTS cloud_maintenance_state (
+  name TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- Wrong share keys per slug and hashed IP, counted in one UPSERT together with
+-- the lock. Ten inside a fixed ten minute window lock that slug for that IP
+-- only, for fifteen minutes. locked_until 0 means not locked.
 CREATE TABLE IF NOT EXISTS share_locks (
   slug TEXT NOT NULL,
   ip_hash TEXT NOT NULL,
   locked_until INTEGER NOT NULL,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  window_started_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (slug, ip_hash)
 );
