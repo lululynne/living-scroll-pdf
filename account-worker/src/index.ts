@@ -788,16 +788,19 @@ async function applyPaddleMembership(
   }
   const verifiedCustomAccountId = await verifiedCheckoutAccountId(env.DB, customAccountId(data), priceId ?? "");
   const account = await findAccount(env.DB, subscriptionId, existingSubscription?.account_id ?? null,
-                                    verifiedCustomAccountId, email, customerId);
+                                    verifiedCustomAccountId, email, customerId)
+    ?? await accountByBoundCustomer(env.DB, customerId);
   if (!account) {
     // A subscription of this product (its price matched) that no account has
     // and no account could take: no subscription row, no named account, and no
     // account under its email at all. It is tombstoned unconfirmed first, so a
     // failed cancel (503) is retried by Paddle and by the cron. Without an
     // email (customer lookup failed) nothing is known yet: 503, no cancel.
-    if (!existingSubscription && !claimed && email && !(await accountEmailTaken(env.DB, email))) {
-      await writePaddleTombstones(env.DB, "", email, [subscriptionId], now, false);
-      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, "", now);
+    // A customer id already bound to an existing account is stronger than the
+    // email (Paddle lets a customer change it): never canceled as an orphan.
+    if (!existingSubscription && !claimed && email && !(await accountEmailTaken(env.DB, email))
+        && !(customerId && (await customerAccountIds(env.DB, customerId)).length > 0)) {
+      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, "", now, email);
     }
     await logWebhook(env.DB, eventID, "account_not_found", JSON.stringify({ eventType, email, subscriptionId }), now);
     return false;
@@ -978,6 +981,29 @@ async function recheckConfirmedTombstone(
   return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, accountId, now);
 }
 
+/** The subscription id an event names: data.id of a subscription event, data.subscription_id of a transaction. */
+function realSubscriptionId(eventType: string, data: Record<string, unknown>): string {
+  return stringValue(data.subscription_id) || (eventType.startsWith("subscription.") ? stringValue(data.id) : "");
+}
+
+/** Existing accounts a Paddle customer id is bound to, on the account or on one of its subscriptions. */
+async function customerAccountIds(db: D1Database, customerId: string): Promise<string[]> {
+  const rows = (await db.prepare(
+    `SELECT id AS account_id FROM accounts WHERE paddle_customer_id = ?1
+     UNION
+     SELECT s.account_id FROM subscriptions s JOIN accounts a ON a.id = s.account_id
+      WHERE s.source = 'paddle' AND s.paddle_customer_id = ?1`,
+  ).bind(customerId).all<{ account_id: string }>()).results;
+  return rows.map((row) => row.account_id);
+}
+
+/** The one existing account a customer id is bound to; null when unbound or bound to more than one. */
+async function accountByBoundCustomer(db: D1Database, customerId: string | null): Promise<AccountRow | null> {
+  if (!customerId) return null;
+  const ids = await customerAccountIds(db, customerId);
+  return ids.length === 1 ? accountById(db, ids[0]) : null;
+}
+
 async function accountEmailTaken(db: D1Database, email: string): Promise<boolean> {
   return (await db.prepare("SELECT 1 AS taken FROM accounts WHERE email = ?").bind(email).first()) !== null;
 }
@@ -999,7 +1025,14 @@ async function cancelOrphanSubscription(
   subscriptionId: string,
   accountId: string,
   now: number,
+  email: string | null = null,
 ): Promise<boolean> {
+  // Queued for the cron before Paddle is asked, so a failed cancel (503) is
+  // retried even after Paddle stops resending. Only a real subscription id is
+  // queued (a transaction event without one carries the transaction id).
+  if (realSubscriptionId(eventType, data) === subscriptionId) {
+    await writePaddleTombstones(env.DB, accountId, email, [subscriptionId], now, false);
+  }
   try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
     await logWebhook(env.DB, eventID, "orphan_subscription_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
     return false;
