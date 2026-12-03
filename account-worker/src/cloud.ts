@@ -113,9 +113,9 @@ export async function handleCloud(request: Request, url: URL, host: CloudHost): 
 async function usageOf(db: D1Database, accountId: string): Promise<Usage> {
   const row = await db.prepare(
     `SELECT COALESCE(SUM(bytes), 0) AS used, COUNT(*) AS count,
-            (SELECT quota_bytes FROM cloud_accounts WHERE account_id = ?) AS quota
-       FROM cloud_items WHERE account_id = ? AND deleted_at IS NULL`,
-  ).bind(accountId, accountId).first<{ used: number; count: number; quota: number | null }>();
+            (SELECT quota_bytes FROM cloud_accounts WHERE account_id = ?1) AS quota
+       FROM cloud_items WHERE account_id = ?1 AND deleted_at IS NULL AND ${notPurgingSql("?1")}`,
+  ).bind(accountId).first<{ used: number; count: number; quota: number | null }>();
   return { used: Number(row?.used ?? 0), count: Number(row?.count ?? 0), quota: Number(row?.quota ?? CLOUD_DEFAULT_QUOTA_BYTES) };
 }
 
@@ -360,11 +360,14 @@ async function uploadItem(
     ).bind(accountId, itemId).first<{ ours: number | null; account: number }>();
     if (Number(state?.ours ?? 0) !== 1) {
       // The cron reclaim has taken (or already removed) the pending row. Drop the object here too.
-      // If that fails and the row is already gone, record the key again so a later reclaim finds it.
+      // If that fails, record the key again. Raising version voids a reclaim that read the row
+      // before the object landed, so its delete leaves the row for a later reclaim.
       try { await bucket.delete(key); } catch {
         try {
-          await db.prepare("INSERT OR IGNORE INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)")
-            .bind(itemId, accountId, key, host.now).run();
+          await db.prepare(
+            `INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(item_id) DO UPDATE SET version = pending_uploads.version + 1, created_at = excluded.created_at`,
+          ).bind(itemId, accountId, key, host.now).run();
         } catch { /* nothing left to record it with */ }
       }
       return host.json({ error: "cloud_upload_expired" }, 409);
@@ -680,6 +683,8 @@ export type MaintenanceResult = {
   reclaimed: number;
   /** Account deletions left in deleting for over 24 hours that this run finished. */
   deletions_resumed: number;
+  /** Tombstoned Paddle subscriptions whose cancel this run confirmed. */
+  cancels_confirmed: number;
   /** D1 statements this run used. */
   queries: number;
   /** True when the cursor reached the last account and starts over next run. */
@@ -701,6 +706,13 @@ export type DeletionResume = {
   olderThan: number;
   resume: (db: D1Database, bucket: R2Bucket, accountId: string, now: number) => Promise<void>;
 };
+
+/**
+ * Cancels tombstoned Paddle subscriptions whose cancel is not confirmed yet
+ * (a webhook that landed after the deletion's last check). Returns how many
+ * were confirmed and how many failed; failures are retried on a later run.
+ */
+export type CancelSweep = (db: D1Database, now: number) => Promise<{ confirmed: number; failed: number }>;
 
 /** Wraps a D1 binding and counts every statement run on it, batch members included. */
 export function countingD1(inner: D1Database): { db: D1Database; count: () => number } {
@@ -742,12 +754,14 @@ export async function runCloudMaintenance(
   membershipMany: MembershipBatchLookup,
   notifier: CloudNotifier,
   deletions?: DeletionResume,
+  cancelSweep?: CancelSweep,
 ): Promise<MaintenanceResult> {
   const counter = countingD1(env.DB);
   const db = counter.db;
   const bucket = env.SCROLL_CLOUD;
   const result: MaintenanceResult = {
-    checked: 0, purged: 0, notices: 0, failed: 0, reclaimed: 0, deletions_resumed: 0, queries: 0, wrapped: false,
+    checked: 0, purged: 0, notices: 0, failed: 0, reclaimed: 0, deletions_resumed: 0, cancels_confirmed: 0,
+    queries: 0, wrapped: false,
   };
   await db.prepare("DELETE FROM share_locks WHERE locked_until <= ?1 AND window_started_at <= ?2")
     .bind(now, now - SHARE_FAIL_WINDOW_SECONDS).run();
@@ -773,6 +787,16 @@ export async function runCloudMaintenance(
         result.failed += 1;
         console.error(JSON.stringify({ kind: "account_delete_resume_failed", account_id: accountId, error: String(error) }));
       }
+    }
+  }
+  if (cancelSweep) {
+    try {
+      const swept = await cancelSweep(db, now);
+      result.cancels_confirmed = swept.confirmed;
+      result.failed += swept.failed;
+    } catch (error) {
+      result.failed += 1;
+      console.error(JSON.stringify({ kind: "paddle_tombstone_sweep_failed", error: String(error) }));
     }
   }
   const cursor = (await db.prepare("SELECT value FROM cloud_maintenance_state WHERE name = ?")
@@ -890,13 +914,15 @@ export async function runCloudMaintenance(
  * which makes a late booking of that upload fail. A booked item keeps its
  * object. Otherwise R2 is asked (HEAD) whether the object exists; one that
  * exists is deleted and checked again. The row goes only once R2 says the
- * object is absent; a failed delete or check keeps the row for the next run.
+ * object is absent, and only if its version is still the one read here (an
+ * upload that recorded its key again in between raised it); a failed delete
+ * or check keeps the row for the next run.
  */
 async function reclaimPendingUploads(db: D1Database, bucket: R2Bucket, now: number): Promise<number> {
   const cutoff = now - PENDING_UPLOAD_TTL_SECONDS;
   const rows = await db.prepare(
-    "SELECT item_id, object_key FROM pending_uploads WHERE created_at <= ? ORDER BY created_at LIMIT 100",
-  ).bind(cutoff).all<{ item_id: string; object_key: string }>();
+    "SELECT item_id, object_key, version FROM pending_uploads WHERE created_at <= ? ORDER BY created_at LIMIT 100",
+  ).bind(cutoff).all<{ item_id: string; object_key: string; version: number }>();
   if (rows.results.length === 0) return 0;
   const ids = rows.results.map((row) => row.item_id);
   for (const part of chunks(ids, 50)) {
@@ -911,23 +937,27 @@ async function reclaimPendingUploads(db: D1Database, bucket: R2Bucket, now: numb
       .bind(...part).all<{ id: string }>();
     for (const row of found.results) booked.add(row.id);
   }
-  const done: string[] = [];
+  const done: Array<{ item_id: string; version: number }> = [];
   for (const row of rows.results) {
-    if (booked.has(row.item_id)) { done.push(row.item_id); continue; }
+    if (booked.has(row.item_id)) { done.push(row); continue; }
     try {
       if (await bucket.head(row.object_key)) {
         await bucket.delete(row.object_key);
         if (await bucket.head(row.object_key)) throw new Error("object still present after delete");
       }
-      done.push(row.item_id);
+      done.push(row);
     } catch (error) {
       console.error(JSON.stringify({ kind: "cloud_pending_object_delete_failed", item_id: row.item_id, error: String(error) }));
     }
   }
+  let removed = 0;
   for (const part of chunks(done, 50)) {
-    await db.prepare(`DELETE FROM pending_uploads WHERE item_id IN (${part.map(() => "?").join(", ")})`).bind(...part).run();
+    const result = await db.prepare(
+      `DELETE FROM pending_uploads WHERE (item_id, version) IN (VALUES ${part.map(() => "(?, ?)").join(", ")})`,
+    ).bind(...part.flatMap((row) => [row.item_id, row.version])).run();
+    removed += result.meta.changes ?? 0;
   }
-  return done.length;
+  return removed;
 }
 
 /**

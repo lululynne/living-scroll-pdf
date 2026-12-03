@@ -147,6 +147,7 @@ export async function runScheduled(env: Env, now: number, services: WorkerServic
       olderThan: now - DELETION_RESUME_AFTER_SECONDS,
       resume: (db, bucket, accountId, at) => resumeAccountDeletion(db, bucket, accountId, at, paddleClientFor(env, services)),
     },
+    (db, at) => cancelUnconfirmedTombstones(db, paddleClientFor(env, services), at),
   );
 }
 
@@ -1144,7 +1145,7 @@ async function finishAccountDeletion(
   ).bind(accountId).all<{ plan: string; member_until: string | null; original_transaction_id: string | null }>()).results;
   // Every Paddle row still present when the batch runs gets a tombstone. One a
   // webhook recorded after the check above stays unconfirmed (unless Paddle
-  // reported it canceled), so its retried webhook cancels it.
+  // reported it canceled); the next cron run cancels it (cancelUnconfirmedTombstones).
   const tombstones = [db.prepare(
     `INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at)
      SELECT id, account_id, ?2, ?3, CASE WHEN status = 'canceled' THEN ?3 ELSE NULL END
@@ -1175,6 +1176,42 @@ async function finishAccountDeletion(
     return { ok: false, error: "account_delete_failed" };
   }
   return { ok: true, appleSubscriptionActive };
+}
+
+/** Unconfirmed tombstones the cron tries to cancel per run. */
+const TOMBSTONE_SWEEP_PAGE = 20;
+
+/**
+ * Cron step: asks Paddle to cancel every tombstoned subscription whose cancel
+ * is not confirmed, including those of deletions that already finished (a
+ * webhook recorded the subscription after the deletion's last check). A
+ * refused cancel whose read answers 404 counts as done (FetchPaddleClient).
+ * A success writes cancel_confirmed_at; a failure is logged and retried on
+ * the next run.
+ */
+async function cancelUnconfirmedTombstones(
+  db: D1Database, client: PaddleClient, now: number,
+): Promise<{ confirmed: number; failed: number }> {
+  const rows = (await db.prepare(
+    `SELECT subscription_id FROM deleted_paddle_subscriptions WHERE cancel_confirmed_at IS NULL
+      ORDER BY deleted_at, subscription_id LIMIT ?`,
+  ).bind(TOMBSTONE_SWEEP_PAGE).all<{ subscription_id: string }>()).results;
+  let confirmed = 0;
+  let failed = 0;
+  for (const { subscription_id: subscriptionId } of rows) {
+    try {
+      await client.cancelSubscription(subscriptionId);
+    } catch (error) {
+      failed += 1;
+      console.error(JSON.stringify({ kind: "tombstone_cancel_failed", subscription_id: subscriptionId, error: String(error) }));
+      continue;
+    }
+    await db.prepare(
+      "UPDATE deleted_paddle_subscriptions SET cancel_confirmed_at = ? WHERE subscription_id = ? AND cancel_confirmed_at IS NULL",
+    ).bind(now, subscriptionId).run();
+    confirmed += 1;
+  }
+  return { confirmed, failed };
 }
 
 /** Deletions left in deleting longer than this are finished by the cron. */

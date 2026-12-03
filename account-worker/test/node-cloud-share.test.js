@@ -1814,7 +1814,7 @@ describe("revision 4: one migration from an empty database", () => {
     for (const name of names) fresh.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"));
     const columns = (table) => fresh.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name);
     expect(columns("cloud_accounts")).toEqual(expect.arrayContaining(["deleting_at", "purge_claimed_at", "purge_started_at"]));
-    expect(columns("pending_uploads")).toEqual(["item_id", "account_id", "object_key", "created_at", "reclaim_started_at"]);
+    expect(columns("pending_uploads")).toEqual(["item_id", "account_id", "object_key", "created_at", "reclaim_started_at", "version"]);
     expect(columns("share_locks")).toEqual(["slug", "ip_hash", "locked_until", "fail_count", "window_started_at"]);
     const lockKey = fresh.prepare("PRAGMA table_info(share_locks)").all().filter((column) => column.pk > 0).map((column) => column.name);
     expect(lockKey).toEqual(["slug", "ip_hash"]);
@@ -1996,7 +1996,7 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
     expect(tombstone("sub_r5_down").cancel_confirmed_at).toBe(now);
   });
 
-  it("a webhook landing after the last cancel check leaves an unconfirmed tombstone; its resend cancels it", async () => {
+  it("a webhook landing after the last cancel check: deletion answers 200, the next cron cancels it and confirms", async () => {
     const email = "r5-gap@example.com";
     const { token, accountId } = await member(email);
     const payload = paddleEventPayload("evt_r5_gap", "subscription.created", {
@@ -2021,13 +2021,24 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
     expect(count("accounts WHERE id = ?", accountId)).toBe(0);
     expect(tombstone("sub_r5_gap")).toEqual({ account_id: accountId, cancel_confirmed_at: null });
 
+    // No resend needed: the cron finds the unconfirmed tombstone. While Paddle fails it stays unconfirmed.
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const down = trackingPaddle({ fail: () => true });
-    expect((await sendPaddle(payload, { paddleClient: down })).status).toBe(503);
+    const failedRun = await runScheduled(env, now + 60, { paddleClient: down });
+    expect(failedRun.cancels_confirmed).toBe(0);
+    expect(failedRun.failed).toBeGreaterThanOrEqual(1);
     expect(tombstone("sub_r5_gap").cancel_confirmed_at).toBeNull();
     const up = trackingPaddle();
-    expect((await sendPaddle(payload, { paddleClient: up })).status).toBe(200);
+    const run = await runScheduled(env, now + 120, { paddleClient: up });
+    expect(run.cancels_confirmed).toBe(1);
     expect(up.canceled).toEqual(["sub_r5_gap"]);
-    expect(tombstone("sub_r5_gap").cancel_confirmed_at).toBe(now);
+    expect(tombstone("sub_r5_gap").cancel_confirmed_at).toBe(now + 120);
+
+    // Confirmed: a later cron and a resent webhook both leave it alone.
+    const after = trackingPaddle();
+    expect((await runScheduled(env, now + 180, { paddleClient: after })).cancels_confirmed).toBe(0);
+    expect((await sendPaddle(payload, { paddleClient: after })).status).toBe(200);
+    expect(after.canceled).toEqual([]);
   });
 
   it("first webhook after the deletion finished: account and ticket gone, it cancels (503 while Paddle fails), then skips", async () => {
@@ -2165,6 +2176,74 @@ describe("revision 5: pending uploads are reclaimed only after 24 hours", () => 
     r2.failDeleteFor = null;
     expect((await runScheduled(env, now + DAY)).reclaimed).toBe(1);
     expect(r2.keysFor(accountId)).toHaveLength(0);
+  });
+});
+
+describe("revision 6", () => {
+  it("cron HEAD sees no object, the upload lands, its delete fails, it records the key again: the cron keeps the row", async () => {
+    const { token, accountId } = await member("r6-version@example.com");
+    let release;
+    let paused;
+    const reachedPut = new Promise((resolve) => { paused = resolve; });
+    r2.beforePut = () => { paused(); return new Promise((resolve) => { release = resolve; }); };
+    const uploading = upload(token, png());
+    await reachedPut;
+    r2.beforePut = null;
+    expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
+
+    // 24 hours later the cron reads the row and asks R2: the object has not landed yet.
+    // Right then the bytes land, the booking is refused, and the upload's own delete fails.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let uploadResult;
+    const head = r2.head.bind(r2);
+    r2.head = async (key) => {
+      const answer = await head(key);
+      r2.head = head;
+      r2.failDeleteFor = `u/${accountId}/`;
+      release();
+      uploadResult = await uploading;
+      return answer;
+    };
+    const raced = await runScheduled(env, now + DAY + 60);
+    r2.head = head;
+    expect(uploadResult.status).toBe(409);
+    expect(raced.reclaimed).toBe(0);
+    expect(r2.keysFor(accountId)).toHaveLength(1);
+    expect(env.DB.prepare("SELECT version FROM pending_uploads WHERE account_id = ?").bind(accountId).first()).toEqual({ version: 1 });
+
+    // R2 recovers. The row carries the upload's request time, already past 24 hours, so the next run removes object and row.
+    r2.failDeleteFor = null;
+    expect((await runScheduled(env, now + DAY + 120)).reclaimed).toBe(1);
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("pending_uploads")).toBe(0);
+  });
+
+  it("a started purge with a permanent link and a renewal: list usage and /cloud/usage show nothing either", async () => {
+    const session = await member("r6-usage@example.com", START + DAY);
+    const item = await uploaded(session.token);
+    const link = await share(session.token, [item.id], { expires_in: "never" });
+    now = START + DAY + 30 * DAY + 1;
+    env.DB.failBatch = (statements) => statements.some((statement) => String(statement.sql).includes("DELETE FROM share_packages WHERE account_id = ?1 AND"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    env.DB.failBatch = null;
+    expect(cloudRow(session.accountId).purge_started_at).toBe(now);
+    expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(1);
+    expect(count("share_packages WHERE id = ? AND expires_at IS NULL", link.share.id)).toBe(1);
+
+    makeDesktopMember(session.accountId, now + 30 * DAY);
+    const list = await (await call("/cloud/items", {}, session.token)).json();
+    expect(list.items).toEqual([]);
+    expect(list.usage).toMatchObject({ used_bytes: 0, item_count: 0 });
+    const usage = await call("/cloud/usage", {}, session.token);
+    expect(usage.status).toBe(200);
+    expect(await usage.json()).toMatchObject({ used_bytes: 0, item_count: 0 });
+    expect((await call(`/s/${link.share.slug}/manifest.json`, { headers: { Authorization: `Bearer ${link.key}` } })).status).toBe(404);
+
+    expect((await runScheduled(env, now + 60)).purged).toBe(1);
+    expect((await upload(session.token, png())).status).toBe(201);
+    const after = await (await call("/cloud/usage", {}, session.token)).json();
+    expect(after).toMatchObject({ used_bytes: 64, item_count: 1 });
   });
 });
 

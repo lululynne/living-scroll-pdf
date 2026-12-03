@@ -75,13 +75,16 @@ CREATE INDEX IF NOT EXISTS share_items_item ON share_items(item_id);
 -- these rows alone: the cron removes a row only after its object is gone.
 -- reclaim_started_at: the cron has taken the row; a booking that sees it set
 -- is refused, so a reclaimed object is never booked.
+-- version: raised each time an upload records its key again; the cron removes
+-- a row only if the version it read is still current.
 -- No foreign key: a row must outlive a deleted account so its object is still found.
 CREATE TABLE IF NOT EXISTS pending_uploads (
   item_id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
   object_key TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  reclaim_started_at INTEGER
+  reclaim_started_at INTEGER,
+  version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS pending_uploads_account ON pending_uploads(account_id);
