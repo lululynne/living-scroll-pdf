@@ -1,0 +1,549 @@
+// Public share doors. One share package, two ways in:
+// people open /s/<slug>, type the key once, and get a signed cookie;
+// AI clients send the key as ?key= or Authorization: Bearer and get JSON,
+// or call the two read-only MCP tools on /mcp.
+
+import { base64url, bearerToken, clientIp, constantTimeEqual, hashSecret, hmacSha256, redactSecrets } from "./crypto";
+import {
+  SHARE_COOKIE_TTL_SECONDS,
+  SHARE_FAIL_LIMIT,
+  SHARE_FAIL_WINDOW_SECONDS,
+  SHARE_LOCK_SECONDS,
+  SHARE_SLUG_PATTERN,
+  cloudAccessFrom,
+  downloadName,
+  isImage,
+  isoOrNull,
+  liveShareItems,
+  normalizeShareKey,
+  objectKey,
+  publicApiOrigin,
+  shareUrls,
+  type CloudItemRow,
+  type MembershipLookup,
+  type SharePackageRow,
+} from "./cloud-common";
+import { fileResponse, zipResponse } from "./cloud";
+
+const COOKIE_NAME = "ls_share";
+const MCP_BODY_LIMIT = 64 * 1024;
+const MCP_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const encoder = new TextEncoder();
+
+export type ShareHost = {
+  env: Env;
+  now: number;
+  pepper: string;
+  membership: MembershipLookup;
+};
+
+export const PUBLIC_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-max-age": "600",
+  "x-robots-tag": "noindex, nofollow",
+  "referrer-policy": "no-referrer",
+  "cache-control": "private, no-store",
+  "x-content-type-options": "nosniff",
+};
+
+const HTML_CSP = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+function publicJson(body: unknown, status: number, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...PUBLIC_HEADERS, ...extra, "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function publicHtml(html: string, status: number, extra: Record<string, string> = {}): Response {
+  return new Response(html, {
+    status,
+    headers: { ...PUBLIC_HEADERS, ...extra, "content-type": "text/html; charset=utf-8", "content-security-policy": HTML_CSP },
+  });
+}
+
+function wantsHtml(request: Request): boolean {
+  return (request.headers.get("accept") ?? "").toLowerCase().includes("text/html");
+}
+
+/**
+ * The single not-found answer. Unknown, expired, revoked, deleted account, and
+ * past-grace shares all get exactly this, so nobody can tell them apart.
+ */
+function shareNotFound(request: Request): Response {
+  if (wantsHtml(request)) return publicHtml(page("链接不可用", `<p class="muted">这个链接不存在或已失效。</p>`), 404);
+  return publicJson({ error: "not_found" }, 404);
+}
+
+function logShare(kind: string, slug: string, secrets: Array<string | null> = []): void {
+  console.warn(redactSecrets(JSON.stringify({ kind, slug: `${slug.slice(0, 6)}…` }), secrets));
+}
+
+/** Returns the share only when it may be opened right now. */
+export async function loadLiveShare(host: ShareHost, slug: string): Promise<SharePackageRow | null> {
+  if (!SHARE_SLUG_PATTERN.test(slug)) return null;
+  const row = await host.env.DB.prepare(
+    `SELECT id, account_id, slug, secret_hash, title, include_summary, expires_at, revoked_at, created_at, last_access_at, access_count
+       FROM share_packages WHERE slug = ?`,
+  ).bind(slug).first<SharePackageRow>();
+  if (!row || row.revoked_at !== null) return null;
+  if (row.expires_at !== null && row.expires_at <= host.now) return null;
+  const access = cloudAccessFrom(await host.membership(row.account_id), host.now);
+  if (access.state === "none") return null;
+  // "Never" links live only while the owner is a member; dated links also run during the grace period.
+  if (row.expires_at === null && access.state !== "active") return null;
+  return row;
+}
+
+type KeyCheck = { ok: true } | { ok: false; locked: boolean; retryAfter: number };
+
+async function checkShareKey(host: ShareHost, request: Request, share: SharePackageRow, presented: string): Promise<KeyCheck> {
+  const db = host.env.DB;
+  const now = host.now;
+  const lock = await db.prepare("SELECT locked_until FROM share_locks WHERE slug = ? AND locked_until > ?")
+    .bind(share.slug, now).first<{ locked_until: number }>();
+  if (lock) return { ok: false, locked: true, retryAfter: lock.locked_until - now };
+  const normalized = normalizeShareKey(presented).slice(0, 128);
+  const computed = await hashSecret(`share:${normalized}`, host.pepper);
+  const ipHash = await hashSecret(`share-ip:${clientIp(request)}`, host.pepper);
+  if (constantTimeEqual(encoder.encode(computed), encoder.encode(share.secret_hash))) {
+    await db.prepare("DELETE FROM share_key_failures WHERE slug = ? AND ip_hash = ?").bind(share.slug, ipHash).run();
+    return { ok: true };
+  }
+  await db.prepare("INSERT INTO share_key_failures (slug, ip_hash, failed_at) VALUES (?, ?, ?)")
+    .bind(share.slug, ipHash, now).run();
+  const recent = await db.prepare(
+    "SELECT COUNT(*) AS count FROM share_key_failures WHERE slug = ? AND ip_hash = ? AND failed_at > ?",
+  ).bind(share.slug, ipHash, now - SHARE_FAIL_WINDOW_SECONDS).first<{ count: number }>();
+  if (Number(recent?.count ?? 0) >= SHARE_FAIL_LIMIT) {
+    await db.prepare(
+      `INSERT INTO share_locks (slug, locked_until) VALUES (?, ?)
+       ON CONFLICT(slug) DO UPDATE SET locked_until = excluded.locked_until`,
+    ).bind(share.slug, now + SHARE_LOCK_SECONDS).run();
+    logShare("share_locked", share.slug, [presented]);
+    return { ok: false, locked: true, retryAfter: SHARE_LOCK_SECONDS };
+  }
+  logShare("share_key_rejected", share.slug, [presented]);
+  return { ok: false, locked: false, retryAfter: 0 };
+}
+
+function keyFailure(check: Extract<KeyCheck, { ok: false }>): Response {
+  if (check.locked) {
+    return publicJson({ error: "share_locked", retry_after_seconds: check.retryAfter }, 429, { "retry-after": String(check.retryAfter) });
+  }
+  return publicJson({ error: "invalid_key" }, 401);
+}
+
+function presentedKey(request: Request, url: URL): string | null {
+  const query = url.searchParams.get("key");
+  if (query !== null && query.trim() !== "") return query;
+  return bearerToken(request);
+}
+
+async function cookieSignature(host: ShareHost, share: SharePackageRow, expires: number): Promise<string> {
+  return base64url(await hmacSha256(host.pepper, encoder.encode(`share-cookie:v1:${share.id}:${expires}:${share.secret_hash}`)));
+}
+
+async function makeCookie(host: ShareHost, share: SharePackageRow): Promise<string> {
+  const expires = host.now + SHARE_COOKIE_TTL_SECONDS;
+  const value = `v1.${expires}.${await cookieSignature(host, share, expires)}`;
+  return `${COOKIE_NAME}=${value}; Path=/s/${share.slug}; Max-Age=${SHARE_COOKIE_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+async function hasValidCookie(host: ShareHost, request: Request, share: SharePackageRow): Promise<boolean> {
+  const header = request.headers.get("cookie") ?? "";
+  for (const part of header.split(";")) {
+    const [name, ...rest] = part.trim().split("=");
+    if (name !== COOKIE_NAME) continue;
+    const match = /^v1\.(\d{1,12})\.([A-Za-z0-9_-]{43})$/.exec(rest.join("="));
+    if (!match) continue;
+    const expires = Number(match[1]);
+    if (expires <= host.now) continue;
+    const expected = await cookieSignature(host, share, expires);
+    if (constantTimeEqual(encoder.encode(expected), encoder.encode(match[2]))) return true;
+  }
+  return false;
+}
+
+async function recordAccess(host: ShareHost, share: SharePackageRow, counted: boolean): Promise<void> {
+  await host.env.DB.prepare(
+    `UPDATE share_packages SET last_access_at = ?, access_count = access_count + ? WHERE id = ?`,
+  ).bind(host.now, counted ? 1 : 0, share.id).run();
+}
+
+export function manifestPayload(host: ShareHost, share: SharePackageRow, items: CloudItemRow[], key: string): Record<string, unknown> {
+  const apiOrigin = publicApiOrigin(host.env);
+  const { url, mcpUrl } = shareUrls(apiOrigin, share.slug);
+  const encodedKey = encodeURIComponent(key);
+  return {
+    title: share.title,
+    url,
+    expires_at: isoOrNull(share.expires_at),
+    item_count: items.length,
+    items: items.map((item) => ({
+      id: item.id,
+      title: item.title,
+      filename: downloadName(item.title, item.content_type),
+      bytes: item.bytes,
+      content_type: item.content_type,
+      width: item.width,
+      height: item.height,
+      download_url: `${url}/items/${encodeURIComponent(item.id)}?key=${encodedKey}`,
+    })),
+    zip_url: `${url}/download.zip?key=${encodedKey}`,
+    how_to: `GET each download_url to fetch the original file. The key also works as Authorization: Bearer. MCP: ${mcpUrl}`,
+  };
+}
+
+export async function handleShareDoor(request: Request, url: URL, host: ShareHost): Promise<Response> {
+  const match = /^\/s\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
+  const key = presentedKey(request, url);
+  try {
+    if (!match) return shareNotFound(request);
+    const slug = match[1];
+    const rest = match[2] ?? "";
+    const method = request.method;
+    const share = await loadLiveShare(host, slug);
+    if (!share) return shareNotFound(request);
+    if (rest === "" && method === "GET") return await door(request, host, share, key);
+    if (rest === "unlock" && method === "POST") return await unlock(request, host, share);
+    if (rest === "manifest.json" && method === "GET") return await manifest(request, host, share, key);
+    if (rest === "download.zip" && method === "GET") return await shareZip(request, host, share, key);
+    const item = /^items\/([^/]+)$/.exec(rest);
+    if (item && method === "GET") return await shareItem(request, url, host, share, key, decodeURIComponent(item[1]));
+    return shareNotFound(request);
+  } catch (error) {
+    console.error(redactSecrets(JSON.stringify({ kind: "share_error", error: String(error) }), [key]));
+    return publicJson({ error: "server_error" }, 500);
+  }
+}
+
+async function manifest(request: Request, host: ShareHost, share: SharePackageRow, key: string | null): Promise<Response> {
+  if (!key) return publicJson({ error: "share_key_required", hint: "Add ?key=<key> or send Authorization: Bearer <key>." }, 401);
+  const check = await checkShareKey(host, request, share, key);
+  if (!check.ok) return keyFailure(check);
+  await recordAccess(host, share, true);
+  return publicJson(manifestPayload(host, share, await liveShareItems(host.env.DB, share.id), normalizeShareKey(key)), 200);
+}
+
+async function door(request: Request, host: ShareHost, share: SharePackageRow, key: string | null): Promise<Response> {
+  // Same link: a key means data (AI), no key from a browser means the page (people).
+  if (key) return await manifest(request, host, share, key);
+  if (!wantsHtml(request)) {
+    return publicJson({ error: "share_key_required", hint: "Add ?key=<key> or send Authorization: Bearer <key>." }, 401);
+  }
+  if (await hasValidCookie(host, request, share)) {
+    await recordAccess(host, share, false);
+    return publicHtml(unlockedPage(share, await liveShareItems(host.env.DB, share.id)), 200);
+  }
+  return publicHtml(lockedPage(share, null), 200);
+}
+
+async function readSmallText(request: Request, limit: number): Promise<string | null> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && Number(declared) > limit) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      try { await reader.cancel(); } catch { /* discarded */ }
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return new TextDecoder().decode(bytes);
+}
+
+async function unlock(request: Request, host: ShareHost, share: SharePackageRow): Promise<Response> {
+  const text = await readSmallText(request, 4096);
+  const key = text === null ? "" : new URLSearchParams(text).get("key") ?? "";
+  if (!key.trim()) return publicHtml(lockedPage(share, "请输入提取码。"), 400);
+  const check = await checkShareKey(host, request, share, key);
+  if (!check.ok) {
+    if (check.locked) {
+      return publicHtml(lockedPage(share, `尝试次数太多，请 ${Math.ceil(check.retryAfter / 60)} 分钟后再试。`), 429,
+        { "retry-after": String(check.retryAfter) });
+    }
+    return publicHtml(lockedPage(share, "提取码不对，请再核对一下。"), 401);
+  }
+  await recordAccess(host, share, true);
+  return new Response(null, {
+    status: 303,
+    headers: { ...PUBLIC_HEADERS, location: `/s/${share.slug}`, "set-cookie": await makeCookie(host, share) },
+  });
+}
+
+/** Key (query or Bearer) or the unlock cookie. */
+async function authorizeRead(
+  request: Request,
+  host: ShareHost,
+  share: SharePackageRow,
+  key: string | null,
+): Promise<Response | null> {
+  if (key) {
+    const check = await checkShareKey(host, request, share, key);
+    return check.ok ? null : keyFailure(check);
+  }
+  if (await hasValidCookie(host, request, share)) return null;
+  return publicJson({ error: "share_key_required", hint: "Add ?key=<key> or send Authorization: Bearer <key>." }, 401);
+}
+
+async function shareItem(
+  request: Request,
+  url: URL,
+  host: ShareHost,
+  share: SharePackageRow,
+  key: string | null,
+  itemId: string,
+): Promise<Response> {
+  const denied = await authorizeRead(request, host, share, key);
+  if (denied) return denied;
+  const item = (await liveShareItems(host.env.DB, share.id)).find((row) => row.id === itemId);
+  const bucket = host.env.SCROLL_CLOUD;
+  if (!item || !bucket) return shareNotFound(request);
+  const object = await bucket.get(objectKey(item.account_id, item.id, "original"));
+  if (!object) return shareNotFound(request);
+  await recordAccess(host, share, false);
+  const inline = url.searchParams.get("inline") === "1" && isImage(item.content_type);
+  return fileResponse(object, item, inline ? "inline" : "attachment", PUBLIC_HEADERS);
+}
+
+async function shareZip(request: Request, host: ShareHost, share: SharePackageRow, key: string | null): Promise<Response> {
+  const denied = await authorizeRead(request, host, share, key);
+  if (denied) return denied;
+  const bucket = host.env.SCROLL_CLOUD;
+  if (!bucket) return shareNotFound(request);
+  await recordAccess(host, share, false);
+  const name = `${share.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 80) || "share"}.zip`;
+  return zipResponse(bucket, await liveShareItems(host.env.DB, share.id), name, PUBLIC_HEADERS)
+    ?? publicJson({ error: "share_zip_too_large" }, 413);
+}
+
+// ---------- HTML ----------
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function page(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>${escapeHtml(title)} · 卷轴PDF</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#faf6f1;color:#3d3431;font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:32px 20px 48px}
+h1{font-size:22px;margin:0 0 4px;word-break:break-word}
+.muted{color:#8a7b76;font-size:14px}
+.card{background:#fff;border:1px solid #f6e3dc;border-radius:16px;padding:20px;margin-top:20px}
+form{display:flex;gap:10px;flex-wrap:wrap}
+input{flex:1 1 220px;font:inherit;padding:12px 14px;border:1px solid #e9a99b;border-radius:12px;background:#faf6f1;letter-spacing:1px}
+button,.btn{font:inherit;border:0;border-radius:12px;padding:12px 18px;background:#e9a99b;color:#fff;text-decoration:none;display:inline-block;text-align:center}
+.btn.soft{background:#f6e3dc;color:#3d3431}
+.error{color:#b4574a;margin:10px 0 0}
+ul{list-style:none;padding:0;margin:0}
+li{background:#fff;border:1px solid #f6e3dc;border-radius:16px;padding:12px;margin-top:14px}
+li img{display:block;width:100%;max-height:360px;object-fit:cover;object-position:top;border-radius:10px;background:#f6e3dc}
+.pdf{display:flex;align-items:center;justify-content:center;height:120px;border-radius:10px;background:#f6e3dc;font-weight:600;color:#b4574a}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:10px}
+.name{word-break:break-all;font-size:14px}
+.all{margin-top:24px;display:block}
+</style></head><body><main>${body}</main></body></html>`;
+}
+
+function lockedPage(share: SharePackageRow, error: string | null): string {
+  const expires = share.expires_at === null ? "" : `<p class="muted">有效期至 ${escapeHtml(new Date(share.expires_at * 1000).toISOString().slice(0, 10))}</p>`;
+  return page(share.title, `<h1>${escapeHtml(share.title)}</h1>${expires}
+<div class="card">
+<form method="post" action="/s/${share.slug}/unlock">
+<input name="key" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入提取码" aria-label="提取码" required>
+<button type="submit">打开</button>
+</form>
+${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
+</div>
+<p class="muted">AI 或脚本：在链接后加 ?key=提取码（或请求头 Authorization: Bearer 提取码）即可拿到 JSON 清单。</p>`);
+}
+
+function unlockedPage(share: SharePackageRow, items: CloudItemRow[]): string {
+  const base = `/s/${share.slug}`;
+  const list = items.map((item) => {
+    const href = `${base}/items/${encodeURIComponent(item.id)}`;
+    const preview = isImage(item.content_type)
+      ? `<img src="${href}?inline=1" alt="${escapeHtml(item.title)}" loading="lazy">`
+      : `<div class="pdf">PDF</div>`;
+    return `<li>${preview}<div class="row"><span class="name">${escapeHtml(item.title)} · ${formatBytes(item.bytes)}</span>
+<a class="btn soft" href="${href}" download="${escapeHtml(downloadName(item.title, item.content_type))}">下载原图</a></div></li>`;
+  }).join("\n");
+  const empty = items.length === 0 ? `<p class="muted">分享的文件已被删除。</p>` : "";
+  return page(share.title, `<h1>${escapeHtml(share.title)}</h1>
+<p class="muted">${items.length} 个文件</p>
+${empty}<ul>${list}</ul>
+${items.length > 0 ? `<a class="btn all" href="${base}/download.zip">全部下载（zip）</a>` : ""}`);
+}
+
+// ---------- MCP (Streamable HTTP, stateless) ----------
+
+type JsonRpcRequest = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
+
+const MCP_TOOLS = [
+  {
+    name: "get_share_manifest",
+    title: "Read a Living Scroll share",
+    description: "List the files in a private Living Scroll share link. Needs the link (or its slug) and the share key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url_or_slug: { type: "string", description: "The share link https://.../s/<slug> or just the slug." },
+        key: { type: "string", description: "The share key (提取码)." },
+      },
+      required: ["url_or_slug", "key"],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "get_share_item",
+    title: "Fetch one file from a Living Scroll share",
+    description: "Fetch one file from a share. Images up to 4 MB come back as image content; larger files and PDFs come back as a download_url.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url_or_slug: { type: "string", description: "The share link or its slug." },
+        key: { type: "string", description: "The share key (提取码)." },
+        item_id: { type: "string", description: "An item id from get_share_manifest." },
+      },
+      required: ["url_or_slug", "key", "item_id"],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+];
+
+function rpcResult(id: unknown, result: unknown): Response {
+  return publicJson({ jsonrpc: "2.0", id, result }, 200);
+}
+
+function rpcError(id: unknown, code: number, message: string, status = 200): Response {
+  return publicJson({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, status);
+}
+
+function toolError(id: unknown, message: string): Response {
+  return rpcResult(id, { content: [{ type: "text", text: message }], isError: true });
+}
+
+function slugFrom(value: string): { slug: string; key: string | null } {
+  const trimmed = value.trim();
+  const fromPath = /\/s\/([a-z2-7]{26})(?:[/?#]|$)/i.exec(trimmed);
+  let key: string | null = null;
+  try { key = new URL(trimmed).searchParams.get("key"); } catch { /* bare slug */ }
+  return { slug: (fromPath?.[1] ?? trimmed).toLowerCase(), key };
+}
+
+function base64Of(bytes: Uint8Array): string {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+export async function handleMcp(request: Request, host: ShareHost): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response(null, { status: 405, headers: { ...PUBLIC_HEADERS, allow: "POST, OPTIONS" } });
+  }
+  const text = await readSmallText(request, MCP_BODY_LIMIT);
+  if (text === null) return rpcError(null, -32600, "Request too large", 413);
+  let message: unknown;
+  try { message = JSON.parse(text); } catch { return rpcError(null, -32700, "Parse error", 400); }
+  if (Array.isArray(message)) return rpcError(null, -32600, "Batch requests are not supported", 400);
+  const rpc = (message && typeof message === "object" ? message : {}) as JsonRpcRequest;
+  if (rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string") return rpcError(rpc.id, -32600, "Invalid request", 400);
+  // Notifications and responses from the client get 202 with no body.
+  if (rpc.id === undefined || rpc.id === null) return new Response(null, { status: 202, headers: PUBLIC_HEADERS });
+  const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<string, unknown>;
+  let secret: string | null = null;
+  try {
+    switch (rpc.method) {
+      case "initialize": {
+        const asked = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+        return rpcResult(rpc.id, {
+          protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: "living-scroll-share", title: "卷轴PDF 私密分享", version: "1.0.0" },
+          instructions: "Read-only access to Living Scroll private share links. Call get_share_manifest first, then get_share_item for each file.",
+        });
+      }
+      case "ping":
+        return rpcResult(rpc.id, {});
+      case "tools/list":
+        return rpcResult(rpc.id, { tools: MCP_TOOLS });
+      case "tools/call": {
+        const name = params.name;
+        const args = (params.arguments && typeof params.arguments === "object" ? params.arguments : {}) as Record<string, unknown>;
+        if (name !== "get_share_manifest" && name !== "get_share_item") return rpcError(rpc.id, -32602, "Unknown tool");
+        const target = typeof args.url_or_slug === "string" ? slugFrom(args.url_or_slug) : null;
+        secret = typeof args.key === "string" && args.key.trim() ? args.key : target?.key ?? null;
+        if (!target || !secret) return toolError(rpc.id, "url_or_slug and key are required.");
+        const share = await loadLiveShare(host, target.slug);
+        if (!share) return toolError(rpc.id, "This share link does not exist or is no longer available.");
+        const check = await checkShareKey(host, request, share, secret);
+        if (!check.ok) {
+          return toolError(rpc.id, check.locked
+            ? `Too many wrong keys. This link is locked; try again in ${check.retryAfter} seconds.`
+            : "The key is wrong.");
+        }
+        const items = await liveShareItems(host.env.DB, share.id);
+        const manifestBody = manifestPayload(host, share, items, normalizeShareKey(secret));
+        if (name === "get_share_manifest") {
+          await recordAccess(host, share, true);
+          return rpcResult(rpc.id, { content: [{ type: "text", text: JSON.stringify(manifestBody, null, 2) }], structuredContent: manifestBody });
+        }
+        const itemId = typeof args.item_id === "string" ? args.item_id : "";
+        const index = items.findIndex((item) => item.id === itemId);
+        if (index < 0) return toolError(rpc.id, "No item with that item_id in this share.");
+        const item = items[index];
+        const described = (manifestBody.items as Array<Record<string, unknown>>)[index];
+        await recordAccess(host, share, false);
+        const bucket = host.env.SCROLL_CLOUD;
+        if (!isImage(item.content_type) || item.bytes > MCP_INLINE_IMAGE_BYTES || !bucket) {
+          return rpcResult(rpc.id, {
+            content: [{ type: "text", text: JSON.stringify({ ...described, note: "Download the file from download_url." }, null, 2) }],
+            structuredContent: described,
+          });
+        }
+        const object = await bucket.get(objectKey(item.account_id, item.id, "original"));
+        if (!object) return toolError(rpc.id, "This file is no longer available.");
+        const bytes = new Uint8Array(await object.arrayBuffer());
+        return rpcResult(rpc.id, {
+          content: [
+            { type: "text", text: `${item.title} (${item.content_type}, ${item.bytes} bytes, ${item.width ?? "?"}x${item.height ?? "?"})` },
+            { type: "image", data: base64Of(bytes), mimeType: item.content_type },
+          ],
+        });
+      }
+      default:
+        return rpcError(rpc.id, -32601, "Method not found");
+    }
+  } catch (error) {
+    console.error(redactSecrets(JSON.stringify({ kind: "mcp_error", error: String(error) }), [secret]));
+    return rpcError(rpc.id, -32603, "Internal error");
+  }
+}

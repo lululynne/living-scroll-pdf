@@ -19,7 +19,21 @@
     // purchases are Sandbox transactions posted to this live worker. Dropping
     // Sandbox would fail review. Only this bundle's sandbox testers and
     // TestFlight testers can produce those transactions.
-    "APPLE_ENVIRONMENTS": "Sandbox,Production"
+    "APPLE_ENVIRONMENTS": "Sandbox,Production",
+    // Base for share links, manifest URLs, and the MCP endpoint in copy_for_ai.
+    "PUBLIC_API_ORIGIN": "https://api.scroll.mymomentsmaker.com"
+  },
+  // Member cloud space. Keys: u/<account_id>/<item_id>/<original|thumb>.
+  // The bucket is created by the coordinator at deploy time.
+  "r2_buckets": [
+    {
+      "binding": "SCROLL_CLOUD",
+      "bucket_name": "living-scroll-cloud"
+    }
+  ],
+  // Daily cloud maintenance: lapse reminders (7 days, 1 day) and cleanup after the 30 day grace.
+  "triggers": {
+    "crons": ["17 3 * * *"]
   },
   "d1_databases": [
     {

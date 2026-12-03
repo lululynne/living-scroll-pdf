@@ -7,6 +7,7 @@ import {
   normalizeEmail,
   randomCode,
   randomToken,
+  redactSecrets,
   sha256,
 } from "./crypto";
 import {
@@ -32,6 +33,9 @@ import {
   verifyAppleSignedPayload,
   type AppleVerifyOptions,
 } from "./apple";
+import { LogCloudNotifier, handleCloud, runCloudMaintenance, type CloudNotifier, type MaintenanceResult } from "./cloud";
+import { cloudRowDeletes, purgeAccountObjects, type MembershipSnapshot } from "./cloud-common";
+import { PUBLIC_HEADERS, handleMcp, handleShareDoor } from "./share";
 
 const FREE_DAILY_LIMIT = 5;
 const APPLE_BODY_LIMIT_BYTES = 1024 * 1024;
@@ -64,6 +68,7 @@ export type WorkerServices = {
   paddleClient?: PaddleClient;
   // Tests inject a generated root here. The production fetch handler never sets it.
   appleRootDer?: Uint8Array;
+  cloudNotifier?: CloudNotifier;
 };
 
 const ACCOUNT_COLUMNS =
@@ -117,7 +122,20 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     return handleRequest(request, env);
   },
+  // Cron Trigger: cloud lapse reminders and cleanup after the grace period.
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runScheduled(env, Math.floor(controller.scheduledTime / 1000)).then(() => undefined));
+  },
 } satisfies ExportedHandler<Env>;
+
+export async function runScheduled(env: Env, now: number, services: WorkerServices = {}): Promise<MaintenanceResult> {
+  return runCloudMaintenance(
+    env,
+    now,
+    (accountId) => cloudMembership(env.DB, accountId, now),
+    services.cloudNotifier ?? new LogCloudNotifier(),
+  );
+}
 
 export async function handleRequest(
   request: Request,
@@ -128,11 +146,33 @@ export async function handleRequest(
   const now = clock();
   const origin = env.WEB_ORIGIN || DEFAULT_WEB_ORIGIN;
   if (request.method === "OPTIONS") {
+    // Share doors and MCP are read-only and keyed by the share secret, so any origin may call them without credentials.
+    const publicPath = new URL(request.url).pathname;
+    if (publicPath.startsWith("/s/") || publicPath === "/mcp") return new Response(null, { status: 204, headers: PUBLIC_HEADERS });
     return new Response(null, { status: 204, headers: corsHeaders(origin) });
   }
   try {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path.startsWith("/cloud/")) {
+      const cloud = await handleCloud(request, url, {
+        env,
+        now,
+        pepper: pepper(env),
+        corsHeaders: corsHeaders(origin),
+        json: (body, status) => json(body, status, origin),
+        session: async (incoming) => {
+          const session = await requireSession(incoming, env, now, origin);
+          return session instanceof Response ? session : { accountId: session.account.id };
+        },
+        membership: (accountId) => cloudMembership(env.DB, accountId, now),
+      });
+      if (cloud) return cloud;
+    }
+    if (path.startsWith("/s/") || path === "/mcp") {
+      const host = { env, now, pepper: pepper(env), membership: (accountId: string) => cloudMembership(env.DB, accountId, now) };
+      return await (path === "/mcp" ? handleMcp(request, host) : handleShareDoor(request, url, host));
+    }
     if (request.method === "POST" && path === "/auth/request-code") return requestCode(request, env, now, origin, services);
     if (request.method === "POST" && path === "/auth/verify") return verifyCode(request, env, now, origin);
     if (request.method === "POST" && path === "/auth/logout") return logout(request, env, now, origin);
@@ -148,7 +188,7 @@ export async function handleRequest(
     if (request.method === "DELETE" && path === "/account") return deleteAccount(request, env, now, origin, services);
     return json({ error: "not_found" }, 404, origin);
   } catch (error) {
-    console.error(JSON.stringify({ kind: "unhandled", error: String(error) }));
+    console.error(redactSecrets(JSON.stringify({ kind: "unhandled", error: String(error) })));
     return json({ error: "server_error" }, 500, origin);
   }
 }
@@ -417,6 +457,24 @@ function membershipIsActive(account: AccountRow, now: number): boolean {
   if (!account.member_until) return false;
   const end = Date.parse(account.member_until);
   return Number.isFinite(end) && Math.floor(end / 1000) > now;
+}
+
+/**
+ * Cloud membership uses the same rules as /me: desktop via membershipIsActive
+ * (Paddle) and iOS via iosIsActive (Apple). Both Apple environments count, as
+ * in DELETE /account. endsAt is the latest member_until on any platform and
+ * starts the 30 day read-only grace once nothing is active.
+ */
+async function cloudMembership(db: D1Database, accountId: string, now: number): Promise<MembershipSnapshot | null> {
+  const account = await accountById(db, accountId);
+  if (!account) return null;
+  const ios = await db.prepare(
+    "SELECT plan, member_until FROM entitlements WHERE account_id = ? AND platform = 'ios'",
+  ).bind(accountId).all<{ plan: string; member_until: string | null }>();
+  const active = membershipIsActive(account, now) || ios.results.some((row) => iosIsActive(row, now));
+  const ends = [untilSeconds(account.member_until), ...ios.results.map((row) => untilSeconds(row.member_until))]
+    .filter((value): value is number => value !== null);
+  return { email: account.email, active, endsAt: ends.length > 0 ? Math.max(...ends) : null };
 }
 
 async function mePayload(
@@ -789,6 +847,14 @@ async function logWebhook(db: D1Database, eventIdValue: string, kind: string, de
 async function deleteAccount(request: Request, env: Env, now: number, origin: string, services: WorkerServices): Promise<Response> {
   const session = await requireSession(request, env, now, origin);
   if (session instanceof Response) return session;
+  // Cloud objects go first: before Paddle is called and before any row is
+  // removed, so a failed R2 call leaves nothing unreachable and a retry is safe.
+  if (env.SCROLL_CLOUD) {
+    try { await purgeAccountObjects(env.SCROLL_CLOUD, session.account.id); } catch (error) {
+      console.error(JSON.stringify({ kind: "account_delete_cloud_failed", error: String(error) }));
+      return json({ error: "cloud_delete_failed" }, 502, origin);
+    }
+  }
   const subscriptions = await env.DB.prepare(
     `SELECT id, status, current_period_ends_at FROM subscriptions
       WHERE account_id = ? AND source = 'paddle'`,
@@ -819,6 +885,7 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
   await env.DB.batch([
     ...tombstones,
     ...appleTombstones,
+    ...cloudRowDeletes(env.DB, session.account.id, true),
     env.DB.prepare("DELETE FROM entitlements WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM reconcile_events WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM usage_events WHERE account_id = ?").bind(session.account.id),

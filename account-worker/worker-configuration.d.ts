@@ -1,5 +1,7 @@
 interface Env {
   DB: D1Database;
+  SCROLL_CLOUD?: R2Bucket;
+  PUBLIC_API_ORIGIN?: string;
   EMAIL_SENDER?: SendEmail;
   WEB_ORIGIN?: string;
   EMAIL_FROM?: string;

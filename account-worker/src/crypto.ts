@@ -82,3 +82,34 @@ export function clientIp(request: Request): string {
     "0.0.0.0"
   );
 }
+
+const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+/** RFC 4648 base32, lowercase, no padding. */
+export function base32(bytes: Uint8Array): string {
+  let output = "";
+  let buffer = 0;
+  let bits = 0;
+  for (const byte of bytes) {
+    buffer = (buffer << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(buffer >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+    buffer &= (1 << bits) - 1;
+  }
+  if (bits > 0) output += BASE32_ALPHABET[(buffer << (5 - bits)) & 31];
+  return output;
+}
+
+/** Removes secrets from text before it reaches console output. */
+export function redactSecrets(text: string, secrets: Array<string | null | undefined> = []): string {
+  let result = text
+    .replace(/([?&](?:key|amp;key)=)[^&\s"'<>#]*/gi, "$1[redacted]")
+    .replace(/(Bearer\s+)[^\s"',}]+/gi, "$1[redacted]");
+  for (const secret of secrets) {
+    if (secret && secret.length >= 8) result = result.split(secret).join("[redacted]");
+  }
+  return result;
+}
