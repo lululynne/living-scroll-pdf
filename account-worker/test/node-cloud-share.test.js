@@ -2274,3 +2274,53 @@ describe("revision 5: Paddle reports a subscription already canceled", () => {
     }
   });
 });
+
+describe("revision 5b: Paddle has no such subscription", () => {
+  const stubPaddle = (readStatus) => vi.stubGlobal("fetch", async (url, init) => {
+    if (init.method === "POST") return new Response("{}", { status: 404 });
+    return new Response(JSON.stringify({ error: { code: "not_found" } }), { status: readStatus });
+  });
+
+  it("a refused cancel whose read answers 404 counts as done; 500 or 401 still throws", async () => {
+    try {
+      const client = new FetchPaddleClient("key", "https://paddle.invalid");
+      stubPaddle(404);
+      await expect(client.cancelSubscription("sub_gone")).resolves.toBeUndefined();
+      stubPaddle(500);
+      await expect(client.cancelSubscription("sub_gone")).rejects.toThrow("HTTP 404");
+      stubPaddle(401);
+      await expect(client.cancelSubscription("sub_gone")).rejects.toThrow("HTTP 404");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("account deletion finishes when Paddle answers 404 for the subscription", async () => {
+    const { token, accountId } = await member("paddle-404@example.com");
+    const subscription = activePaddleSubscription(accountId);
+    stubPaddle(404);
+    try {
+      const paddleClient = new FetchPaddleClient("key", "https://paddle.invalid");
+      expect((await call("/account", { method: "DELETE" }, token, { paddleClient })).status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+    expect(count("deleted_paddle_subscriptions WHERE subscription_id = ? AND cancel_confirmed_at IS NOT NULL", subscription)).toBe(1);
+  });
+
+  it("account deletion stops with 502 when the read answers 500", async () => {
+    const { token, accountId } = await member("paddle-500@example.com");
+    activePaddleSubscription(accountId);
+    stubPaddle(500);
+    try {
+      const paddleClient = new FetchPaddleClient("key", "https://paddle.invalid");
+      const response = await call("/account", { method: "DELETE" }, token, { paddleClient });
+      expect(response.status).toBe(502);
+      expect((await response.json()).error).toBe("subscription_cancel_failed");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(count("accounts WHERE id = ?", accountId)).toBe(1);
+  });
+});

@@ -15,6 +15,13 @@ export interface PaddleClient {
   getCustomerEmail(customerId: string): Promise<string | null>;
 }
 
+/** A Paddle API answer with a non-2xx status. */
+export class PaddleHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`paddle request failed with HTTP ${status}`);
+  }
+}
+
 export class FetchPaddleClient implements PaddleClient {
   private readonly base: string;
 
@@ -38,7 +45,9 @@ export class FetchPaddleClient implements PaddleClient {
   /**
    * Resolves once Paddle has the subscription canceled or scheduled to cancel.
    * A refused cancel (Paddle refuses one on a subscription already canceled)
-   * counts as done only when a fresh read of the subscription says so.
+   * counts as done only when a fresh read of the subscription says so, or
+   * when that read answers 404: a subscription Paddle does not have cannot
+   * bill again. Any other read failure (network, 5xx, 401) rethrows.
    */
   async cancelSubscription(subscriptionId: string): Promise<void> {
     const path = `/subscriptions/${encodeURIComponent(subscriptionId)}`;
@@ -49,7 +58,10 @@ export class FetchPaddleClient implements PaddleClient {
       });
     } catch (error) {
       let current: Record<string, unknown>;
-      try { current = asRecord((await this.request(path, { method: "GET" })).data); } catch { throw error; }
+      try { current = asRecord((await this.request(path, { method: "GET" })).data); } catch (readError) {
+        if (readError instanceof PaddleHttpError && readError.status === 404) return;
+        throw error;
+      }
       if (!paddleCancelSettled(current)) throw error;
     }
   }
@@ -75,7 +87,7 @@ export class FetchPaddleClient implements PaddleClient {
     } catch (error) {
       throw new Error(`paddle request failed: ${String(error)}`);
     }
-    if (!response.ok) throw new Error(`paddle request failed with HTTP ${response.status}`);
+    if (!response.ok) throw new PaddleHttpError(response.status);
     const json = (await response.json()) as unknown;
     return asRecord(json);
   }
