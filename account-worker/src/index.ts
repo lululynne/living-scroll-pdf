@@ -19,6 +19,7 @@ import {
   eventId,
   firstPriceId,
   occurredAtSeconds,
+  paddleCancelSettled,
   periodEndsAt,
   planForPrice,
   priceIdOf,
@@ -634,9 +635,12 @@ async function checkout(request: Request, env: Env, now: number, origin: string)
   const ticket = randomToken(24);
   const ticketHash = await hashSecret(ticket, pepper(env));
   const customData = JSON.stringify({ account_id: session.account.id });
-  await env.DB.prepare(
-    "INSERT INTO checkout_tickets (ticket_hash, account_id, price_id, plan, custom_data, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  // The deleting check is part of the insert, so a deletion mark written after the check above still stops it.
+  const issued = await env.DB.prepare(
+    `INSERT INTO checkout_tickets (ticket_hash, account_id, price_id, plan, custom_data, expires_at, created_at)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT ${accountDeletingSql("?2")}`,
   ).bind(ticketHash, session.account.id, priceId, plan, customData, now + CHECKOUT_TTL_SECONDS, now).run();
+  if ((issued.meta.changes ?? 0) !== 1) return json({ error: "account_deleting" }, 409, origin);
   return json({
     ticket,
     price_id: priceId,
@@ -645,6 +649,14 @@ async function checkout(request: Request, env: Env, now: number, origin: string)
     checkout_url: `https://scroll.mymomentsmaker.com/pricing?checkout=${encodeURIComponent(ticket)}`,
     expires_at: now + CHECKOUT_TTL_SECONDS,
   }, 200, origin);
+}
+
+/**
+ * SQL that is true while the account in the given placeholder is being deleted.
+ * Written into the checkout ticket statements, so the check and the write are one statement.
+ */
+function accountDeletingSql(placeholder: string): string {
+  return `EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ${placeholder} AND deleting_at IS NOT NULL)`;
 }
 
 async function redeemCheckout(request: Request, env: Env, now: number, origin: string): Promise<Response> {
@@ -658,10 +670,16 @@ async function redeemCheckout(request: Request, env: Env, now: number, origin: s
   if (!row || row.expires_at <= now) return json({ error: "checkout_ticket_invalid" }, 410, origin);
   if (await accountDeleting(env.DB, row.account_id)) return json({ error: "account_deleting" }, 409, origin);
   const source = stringValue(body?.source).trim().slice(0, 120) || request.headers.get("Origin")?.slice(0, 120) || "checkout-redeem";
+  // Same here: the redeem is written only while the ticket's account is not deleting.
   const result = await env.DB.prepare(
-    "UPDATE checkout_tickets SET used_at = ?, redeemed_source = ? WHERE ticket_hash = ? AND used_at IS NULL AND expires_at > ?",
-  ).bind(now, source, ticketHash, now).run();
-  if ((result.meta.changes ?? 0) !== 1) return json({ error: "checkout_ticket_invalid" }, 410, origin);
+    `UPDATE checkout_tickets SET used_at = ?1, redeemed_source = ?2
+      WHERE ticket_hash = ?3 AND used_at IS NULL AND expires_at > ?1
+        AND NOT ${accountDeletingSql("checkout_tickets.account_id")}`,
+  ).bind(now, source, ticketHash).run();
+  if ((result.meta.changes ?? 0) !== 1) {
+    if (await accountDeleting(env.DB, row.account_id)) return json({ error: "account_deleting" }, 409, origin);
+    return json({ error: "checkout_ticket_invalid" }, 410, origin);
+  }
   let customData: unknown;
   try { customData = JSON.parse(row.custom_data); } catch { customData = {}; }
   return json({ price_id: row.price_id, plan: row.plan, custom_data: customData }, 200, origin);
@@ -731,9 +749,14 @@ async function applyPaddleMembership(
     return true;
   }
   const subscriptionId = stringValue(data.subscription_id) || stringValue(data.id) || `transaction:${stringValue(data.id)}`;
-  const deleted = await env.DB.prepare("SELECT subscription_id FROM deleted_paddle_subscriptions WHERE subscription_id = ?")
-    .bind(subscriptionId).first<{ subscription_id: string }>();
+  const deleted = await env.DB.prepare(
+    "SELECT account_id, cancel_confirmed_at FROM deleted_paddle_subscriptions WHERE subscription_id = ?",
+  ).bind(subscriptionId).first<{ account_id: string; cancel_confirmed_at: number | null }>();
   if (deleted) {
+    if (deleted.cancel_confirmed_at === null) {
+      // The account is gone but Paddle never confirmed this cancel: try again.
+      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, deleted.account_id, now);
+    }
     await logWebhook(env.DB, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now);
     return true;
   }
@@ -753,6 +776,13 @@ async function applyPaddleMembership(
   const account = await findAccount(env.DB, subscriptionId, existingSubscription?.account_id ?? null,
                                     verifiedCustomAccountId, email, customerId);
   if (!account) {
+    // The checkout named an account that no longer exists: it was deleted
+    // (account ids exist only from sign-in on, and a checkout needs a session).
+    // Nothing can be bound, so the subscription is canceled.
+    const claimed = customAccountId(data);
+    if (claimed && !(await accountById(env.DB, claimed))) {
+      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, claimed, now);
+    }
     await logWebhook(env.DB, eventID, "account_not_found", JSON.stringify({ eventType, email, subscriptionId }), now);
     return false;
   }
@@ -876,56 +906,98 @@ async function cancelForDeletingAccount(
        current_period_ends_at = excluded.current_period_ends_at,
        updated_at = excluded.updated_at`,
   ).bind(subscriptionId, account.id, customerId ?? account.paddle_customer_id, priceId, status, endsAt, occurred, now, eventID).run();
-  if (status !== "canceled" && endSeconds > now) {
+  if (!eventReportsCanceled(eventType, data)) {
     try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
       await logWebhook(env.DB, eventID, "deleting_account_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
       return false;
     }
   }
-  await writePaddleTombstones(env.DB, account.id, account.email, [subscriptionId], now);
+  await writePaddleTombstones(env.DB, account.id, account.email, [subscriptionId], now, true);
   await logWebhook(env.DB, eventID, "deleting_account_subscription_canceled", JSON.stringify({ eventType, subscriptionId }), now);
   return true;
 }
 
-async function writePaddleTombstones(db: D1Database, accountId: string, email: string | null, ids: string[], now: number): Promise<void> {
-  if (ids.length === 0) return;
-  await db.batch(paddleTombstones(db, accountId, email, ids, now));
-}
-
-function paddleTombstones(db: D1Database, accountId: string, email: string | null, ids: string[], now: number): D1PreparedStatement[] {
-  return ids.map((id) => db.prepare(
-    `INSERT OR REPLACE INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at)
-     VALUES (?, ?, ?, ?)`,
-  ).bind(id, accountId, email ?? "", now));
+/** A subscription event whose own payload says Paddle has it canceled or scheduled to cancel. */
+function eventReportsCanceled(eventType: string, data: Record<string, unknown>): boolean {
+  return eventType.startsWith("subscription.") && paddleCancelSettled(data);
 }
 
 /**
- * Cancels every Paddle subscription of the account that is not canceled, not
- * past its period, and has no tombstone yet. Queried fresh on each call, so a
- * subscription that arrived after deletion started is caught too. Throws on
- * the first failed cancel; returns the ids canceled before that.
+ * A Paddle event for a subscription no existing account can take: its account
+ * was deleted (tombstone without a confirmed cancel, or a checkout naming an
+ * account that is gone). Paddle is asked to cancel; only a confirmed cancel
+ * writes cancel_confirmed_at. A failed cancel answers 503 so Paddle retries.
+ */
+async function cancelOrphanSubscription(
+  env: Env,
+  services: WorkerServices,
+  eventID: string,
+  eventType: string,
+  data: Record<string, unknown>,
+  subscriptionId: string,
+  accountId: string,
+  now: number,
+): Promise<boolean> {
+  if (!eventReportsCanceled(eventType, data)) {
+    try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
+      await logWebhook(env.DB, eventID, "orphan_subscription_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
+      return false;
+    }
+  }
+  await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, true);
+  await logWebhook(env.DB, eventID, "orphan_subscription_canceled", JSON.stringify({ eventType, subscriptionId }), now);
+  return true;
+}
+
+async function writePaddleTombstones(
+  db: D1Database, accountId: string, email: string | null, ids: string[], now: number, confirmed: boolean,
+): Promise<void> {
+  if (ids.length === 0) return;
+  await db.batch(paddleTombstones(db, accountId, email, ids, now, confirmed));
+}
+
+/** Upserts tombstones. A confirmed cancel is never cleared by a later write. */
+const TOMBSTONE_CONFLICT = `ON CONFLICT(subscription_id) DO UPDATE SET
+       email = CASE WHEN deleted_paddle_subscriptions.email = '' THEN excluded.email ELSE deleted_paddle_subscriptions.email END,
+       cancel_confirmed_at = COALESCE(deleted_paddle_subscriptions.cancel_confirmed_at, excluded.cancel_confirmed_at)`;
+
+/** confirmed: Paddle confirmed the cancel of every id (call succeeded, or reported canceled). */
+function paddleTombstones(
+  db: D1Database, accountId: string, email: string | null, ids: string[], now: number, confirmed: boolean,
+): D1PreparedStatement[] {
+  return ids.map((id) => db.prepare(
+    `INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at)
+     VALUES (?, ?, ?, ?, ?)
+     ${TOMBSTONE_CONFLICT}`,
+  ).bind(id, accountId, email ?? "", now, confirmed ? now : null));
+}
+
+/**
+ * Confirms the cancel of every Paddle subscription of the account that has no
+ * confirmed tombstone yet: a row Paddle already reported canceled is confirmed
+ * as is, every other row (whatever its period says) is canceled through the
+ * API. Queried fresh on each call, so a subscription that arrived after
+ * deletion started is caught too. Throws on the first failed cancel; returns
+ * the ids confirmed before that.
  */
 async function cancelOpenPaddleSubscriptions(
   db: D1Database,
   client: PaddleClient,
   accountId: string,
-  now: number,
-  onCanceled: (id: string) => Promise<void>,
+  onConfirmed: (id: string) => Promise<void>,
 ): Promise<string[]> {
   const rows = (await db.prepare(
-    `SELECT id, status, current_period_ends_at FROM subscriptions
+    `SELECT id, status FROM subscriptions
       WHERE account_id = ? AND source = 'paddle'
-        AND id NOT IN (SELECT subscription_id FROM deleted_paddle_subscriptions)`,
-  ).bind(accountId).all<{ id: string; status: string; current_period_ends_at: string | null }>()).results;
-  const canceled: string[] = [];
+        AND id NOT IN (SELECT subscription_id FROM deleted_paddle_subscriptions WHERE cancel_confirmed_at IS NOT NULL)`,
+  ).bind(accountId).all<{ id: string; status: string }>()).results;
+  const confirmed: string[] = [];
   for (const subscription of rows) {
-    const end = subscription.current_period_ends_at ? Date.parse(subscription.current_period_ends_at) / 1000 : 0;
-    if (subscription.status === "canceled" || !(end > now)) continue;
-    await client.cancelSubscription(subscription.id);
-    canceled.push(subscription.id);
-    await onCanceled(subscription.id);
+    if (subscription.status !== "canceled") await client.cancelSubscription(subscription.id);
+    confirmed.push(subscription.id);
+    await onConfirmed(subscription.id);
   }
-  return canceled;
+  return confirmed;
 }
 
 async function verifiedCheckoutAccountId(
@@ -998,7 +1070,7 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
   if (cloud?.deleting_at === null || cloud?.deleting_at === undefined) {
     // First call: billing is canceled before anything is marked, so a failed cancel leaves the account as it was.
     let canceled: string[];
-    try { canceled = await cancelOpenPaddleSubscriptions(env.DB, client, accountId, now, async () => {}); } catch (error) {
+    try { canceled = await cancelOpenPaddleSubscriptions(env.DB, client, accountId, async () => {}); } catch (error) {
       console.error(JSON.stringify({ kind: "account_delete_cancel_failed", error: String(error) }));
       return json({ error: "subscription_cancel_failed" }, 502, origin);
     }
@@ -1011,7 +1083,7 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
              updated_at = excluded.updated_at`,
         ).bind(accountId, now, now),
         // Tombstones mark these as canceled, so the cancel pass below and later retries skip them.
-        ...paddleTombstones(env.DB, accountId, session.account.email, canceled, now),
+        ...paddleTombstones(env.DB, accountId, session.account.email, canceled, now, true),
       ]);
     } catch (error) {
       console.error(JSON.stringify({ kind: "account_delete_mark_failed", error: String(error) }));
@@ -1042,13 +1114,17 @@ async function finishAccountDeletion(
   now: number,
 ): Promise<DeletionOutcome> {
   const accountId = account.id;
-  try {
-    await cancelOpenPaddleSubscriptions(db, client, accountId, now,
-      (id) => writePaddleTombstones(db, accountId, account.email, [id], now));
-  } catch (error) {
-    console.error(JSON.stringify({ kind: "account_delete_cancel_failed", error: String(error) }));
-    return { ok: false, error: "subscription_cancel_failed" };
-  }
+  const confirmCancels = async (): Promise<boolean> => {
+    try {
+      await cancelOpenPaddleSubscriptions(db, client, accountId,
+        (id) => writePaddleTombstones(db, accountId, account.email, [id], now, true));
+      return true;
+    } catch (error) {
+      console.error(JSON.stringify({ kind: "account_delete_cancel_failed", error: String(error) }));
+      return false;
+    }
+  };
+  if (!(await confirmCancels())) return { ok: false, error: "subscription_cancel_failed" };
   if (bucket) {
     try {
       await purgeAccountObjects(bucket, accountId);
@@ -1058,15 +1134,23 @@ async function finishAccountDeletion(
       return { ok: false, error: "cloud_delete_failed" };
     }
   }
+  // Again right before the batch: a subscription a webhook recorded while R2
+  // was being emptied must be confirmed canceled too, or nothing is removed.
+  if (!(await confirmCancels())) return { ok: false, error: "subscription_cancel_failed" };
   const email = account.email;
-  const subscriptions = email === null ? [] : (await db.prepare(
-    "SELECT id FROM subscriptions WHERE account_id = ? AND source = 'paddle'",
-  ).bind(accountId).all<{ id: string }>()).results;
   const iosRows = email === null ? [] : (await db.prepare(
     `SELECT plan, member_until, original_transaction_id FROM entitlements
       WHERE account_id = ? AND platform = 'ios'`,
   ).bind(accountId).all<{ plan: string; member_until: string | null; original_transaction_id: string | null }>()).results;
-  const tombstones = paddleTombstones(db, accountId, email, subscriptions.map((subscription) => subscription.id), now);
+  // Every Paddle row still present when the batch runs gets a tombstone. One a
+  // webhook recorded after the check above stays unconfirmed (unless Paddle
+  // reported it canceled), so its retried webhook cancels it.
+  const tombstones = [db.prepare(
+    `INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at)
+     SELECT id, account_id, ?2, ?3, CASE WHEN status = 'canceled' THEN ?3 ELSE NULL END
+       FROM subscriptions WHERE account_id = ?1 AND source = 'paddle'
+     ${TOMBSTONE_CONFLICT}`,
+  ).bind(accountId, email ?? "", now)];
   const appleSubscriptionActive = iosRows.some((row) => row.plan === "member" && (untilSeconds(row.member_until) ?? 0) > now);
   const appleTombstones = iosRows.flatMap((row) => row.original_transaction_id ? [db.prepare(
     `INSERT OR REPLACE INTO deleted_apple_transactions (original_transaction_id, account_id, email, deleted_at)

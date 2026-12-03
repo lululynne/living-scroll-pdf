@@ -1,7 +1,7 @@
 -- Member cloud space and private share links.
 -- Objects live in R2 (binding SCROLL_CLOUD) under u/<account_id>/<item_id>/<original|thumb>.
--- This migration only adds tables. Existing tables and columns are not touched,
--- and nothing is dropped. It holds the final structure of the cloud space
+-- This migration adds tables and one column to deleted_paddle_subscriptions
+-- (cancel_confirmed_at, see the end of the file). Nothing is dropped. It holds the final structure of the cloud space
 -- (an earlier 0007 was folded in before any environment applied either file).
 -- All *_at columns are unix seconds, like the rest of this schema.
 
@@ -105,3 +105,11 @@ CREATE TABLE IF NOT EXISTS share_locks (
   window_started_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (slug, ip_hash)
 );
+
+-- When Paddle confirmed the cancel of a tombstoned subscription (the cancel call
+-- succeeded, or Paddle reported it canceled). NULL means not confirmed yet: a
+-- webhook for that subscription retries the cancel instead of skipping it.
+-- Tombstones written before this column were written only after their cancel
+-- succeeded (the deletion stopped on any failed cancel), so they count as confirmed.
+ALTER TABLE deleted_paddle_subscriptions ADD COLUMN cancel_confirmed_at INTEGER;
+UPDATE deleted_paddle_subscriptions SET cancel_confirmed_at = deleted_at WHERE cancel_confirmed_at IS NULL;

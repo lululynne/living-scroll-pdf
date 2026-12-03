@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, runScheduled } from "../src/index.ts";
 import { FakeEmailSender } from "../src/email.ts";
-import { FakePaddleClient } from "../src/paddle.ts";
+import { FakePaddleClient, FetchPaddleClient } from "../src/paddle.ts";
 import { crc32 } from "../src/zip.ts";
 import { redactSecrets } from "../src/crypto.ts";
 
@@ -73,7 +73,7 @@ class LocalD1 {
 }
 
 class FakeR2 {
-  constructor() { this.objects = new Map(); this.beforePut = null; this.failGet = null; this.failList = null; this.onPut = null; this.keepOnDelete = null; this.failDeleteFor = null; }
+  constructor() { this.objects = new Map(); this.beforePut = null; this.failGet = null; this.failList = null; this.onPut = null; this.keepOnDelete = null; this.failDeleteFor = null; this.beforeDelete = null; }
   async put(key, value, options = {}) {
     const bytes = new Uint8Array(await new Response(value).arrayBuffer());
     if (this.beforePut) await this.beforePut(key);
@@ -98,6 +98,7 @@ class FakeR2 {
     return object ? { key, size: object.bytes.length } : null;
   }
   async delete(keys) {
+    if (this.beforeDelete) await this.beforeDelete(keys);
     for (const key of [].concat(keys)) {
       if (this.failDeleteFor && key.startsWith(this.failDeleteFor)) throw new Error("r2 delete failed");
       // Simulates a delete that reports success but leaves the object behind.
@@ -161,6 +162,7 @@ beforeEach(() => {
   r2.beforePut = null;
   r2.keepOnDelete = null;
   r2.failDeleteFor = null;
+  r2.beforeDelete = null;
   env.DB.failBatch = null;
   emailSender.messages.splice(0);
   now = START;
@@ -1155,7 +1157,7 @@ describe("revision 2: uploads racing deletion and cleanup", () => {
     expect(count("pending_uploads")).toBe(0);
   });
 
-  it("reclaims pending uploads older than an hour: unbooked objects go, booked ones stay", async () => {
+  it("reclaims pending uploads older than 24 hours: unbooked objects go, booked and younger ones stay", async () => {
     const { token, accountId } = await member("reclaim@example.com", now + 365 * DAY);
     const booked = await uploaded(token);
     const orphanKey = `u/${accountId}/orphan/original`;
@@ -1163,9 +1165,9 @@ describe("revision 2: uploads racing deletion and cleanup", () => {
     const freshKey = `u/${accountId}/fresh/original`;
     r2.objects.set(freshKey, { bytes: new Uint8Array([1]), httpMetadata: {} });
     const insert = env.DB.prepare("INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)");
-    insert.bind("orphan", accountId, orphanKey, now - 3600).run();
-    insert.bind(booked.id, accountId, `u/${accountId}/${booked.id}/original`, now - 7200).run();
-    insert.bind("fresh", accountId, freshKey, now - 60).run();
+    insert.bind("orphan", accountId, orphanKey, now - DAY).run();
+    insert.bind(booked.id, accountId, `u/${accountId}/${booked.id}/original`, now - DAY - 3600).run();
+    insert.bind("fresh", accountId, freshKey, now - DAY + 60).run();
     const result = await runScheduled(env, now);
     expect(result.reclaimed).toBe(2);
     expect(r2.objects.has(orphanKey)).toBe(false);
@@ -1684,13 +1686,13 @@ describe("revision 4: in-flight uploads outlive account deletion", () => {
     expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(0);
 
     // R2 still failing: the cron keeps the pending row.
-    const failedRun = await runScheduled(env, now + 3600);
+    const failedRun = await runScheduled(env, now + DAY);
     expect(failedRun.reclaimed).toBe(0);
     expect(errors.mock.calls.some(([line]) => String(line).includes("cloud_pending_object_delete_failed"))).toBe(true);
     expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
 
     r2.failDeleteFor = null;
-    const run = await runScheduled(env, now + 3660);
+    const run = await runScheduled(env, now + DAY + 60);
     expect(run.reclaimed).toBe(1);
     expect(r2.keysFor(accountId)).toHaveLength(0);
     expect(count("pending_uploads")).toBe(0);
@@ -1715,7 +1717,7 @@ describe("revision 4: in-flight uploads outlive account deletion", () => {
     expect(r2.objects.has(p2)).toBe(false);
     // The cleanup batch left the row; once old enough the reclaim sees the object gone and drops it.
     expect(count("pending_uploads WHERE item_id = 'p2'")).toBe(1);
-    expect((await runScheduled(env, now + 3600)).reclaimed).toBe(1);
+    expect((await runScheduled(env, now + DAY)).reclaimed).toBe(1);
     expect(count("pending_uploads WHERE item_id = 'p2'")).toBe(0);
   });
 });
@@ -1835,7 +1837,7 @@ describe("revision 4: upload booking and share creation races", () => {
     expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(0);
     r2.onPut = null;
     r2.failDeleteFor = null;
-    expect((await runScheduled(env, now + 3600)).reclaimed).toBe(1);
+    expect((await runScheduled(env, now + DAY)).reclaimed).toBe(1);
     expect(r2.keysFor(accountId)).toHaveLength(0);
     expect(count("pending_uploads")).toBe(0);
   });
@@ -1907,5 +1909,368 @@ describe("revision 4: MCP request checks", () => {
     const goodHeader = await rawMcp({ jsonrpc: "2.0", id: 4, method: "tools/list" }, { "MCP-Protocol-Version": "2025-03-26" });
     expect(goodHeader.status).toBe(200);
     expect(goodHeader.body.result.tools).toHaveLength(2);
+  });
+});
+
+// ---- revision 5 ----
+
+function paddleEventPayload(eventId, eventType, data) {
+  return JSON.stringify({
+    event_id: eventId,
+    event_type: eventType,
+    occurred_at: new Date(now * 1000).toISOString(),
+    data: {
+      items: [{ price: { id: "pri_test_monthly" } }],
+      current_billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+      ...data,
+    },
+  });
+}
+
+async function sendPaddle(payload, services = {}, targetEnv = env) {
+  const init = { method: "POST", headers: { "Paddle-Signature": await paddleSignature(payload) }, body: payload };
+  return handleRequest(request("/paddle/webhook", init), targetEnv, () => now, { emailSender, paddleClient: paddle, ...services });
+}
+
+async function redeemedCheckout(token) {
+  const checkout = await (await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token)).json();
+  expect((await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket }) })).status).toBe(200);
+}
+
+function tombstone(subscriptionId) {
+  return env.DB.prepare("SELECT account_id, cancel_confirmed_at FROM deleted_paddle_subscriptions WHERE subscription_id = ?")
+    .bind(subscriptionId).first();
+}
+
+describe("revision 5: subscriptions no account can take are canceled", () => {
+  it("deletion in progress: the webhook's cancel fails (503), the deletion cancels it before its batch, the resent webhook is skipped", async () => {
+    const email = "r5-during@example.com";
+    const { token, accountId } = await member(email);
+    await uploaded(token);
+    await redeemedCheckout(token);
+    const payload = paddleEventPayload("evt_r5_during", "subscription.created", {
+      id: "sub_r5_during", status: "active", customer_id: "ctm_r5_during", customer: { email }, custom_data: { account_id: accountId },
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let during;
+    r2.beforeDelete = async () => {
+      r2.beforeDelete = null;
+      during = await sendPaddle(payload, { paddleClient: trackingPaddle({ fail: () => true }) });
+    };
+    const client = trackingPaddle();
+    const deleted = await call("/account", { method: "DELETE" }, token, { paddleClient: client });
+    expect(during.status).toBe(503);
+    expect(deleted.status).toBe(200);
+    expect(client.canceled).toEqual(["sub_r5_during"]);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+    expect(tombstone("sub_r5_during").cancel_confirmed_at).toBe(now);
+
+    const resent = trackingPaddle();
+    expect((await sendPaddle(payload, { paddleClient: resent })).status).toBe(200);
+    expect(resent.canceled).toEqual([]);
+  });
+
+  it("deletion in progress with Paddle still down: the deletion answers 502 and removes no row", async () => {
+    const email = "r5-during-down@example.com";
+    const { token, accountId } = await member(email);
+    await uploaded(token);
+    const payload = paddleEventPayload("evt_r5_down", "subscription.created", {
+      id: "sub_r5_down", status: "active", customer_id: "ctm_r5_down", customer: { email },
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const down = trackingPaddle({ fail: (id) => id === "sub_r5_down" });
+    r2.beforeDelete = async () => {
+      r2.beforeDelete = null;
+      expect((await sendPaddle(payload, { paddleClient: down })).status).toBe(503);
+    };
+    const deleted = await call("/account", { method: "DELETE" }, token, { paddleClient: down });
+    expect(deleted.status).toBe(502);
+    expect((await deleted.json()).error).toBe("subscription_cancel_failed");
+    expect(count("accounts WHERE id = ?", accountId)).toBe(1);
+    expect(count("subscriptions WHERE id = 'sub_r5_down'")).toBe(1);
+
+    const up = trackingPaddle();
+    expect((await call("/account", { method: "DELETE" }, token, { paddleClient: up })).status).toBe(200);
+    expect(up.canceled).toEqual(["sub_r5_down"]);
+    expect(tombstone("sub_r5_down").cancel_confirmed_at).toBe(now);
+  });
+
+  it("a webhook landing after the last cancel check leaves an unconfirmed tombstone; its resend cancels it", async () => {
+    const email = "r5-gap@example.com";
+    const { token, accountId } = await member(email);
+    const payload = paddleEventPayload("evt_r5_gap", "subscription.created", {
+      id: "sub_r5_gap", status: "active", customer_id: "ctm_r5_gap", customer: { email },
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let checks = 0;
+    let gap;
+    const hooked = hookedEnv(
+      (sql) => sql.includes("cancel_confirmed_at IS NOT NULL") && sql.includes("FROM subscriptions"),
+      async () => {
+        checks += 1;
+        // Checks: the first DELETE's pass before the mark, the pass before R2, then the one right before the batch.
+        if (checks === 3) gap = await sendPaddle(payload, { paddleClient: trackingPaddle({ fail: () => true }) });
+      },
+    );
+    const deleted = await handleRequest(request("/account", { method: "DELETE" }, token), hooked, () => now,
+                                        { emailSender, paddleClient: trackingPaddle() });
+    expect(checks).toBe(3);
+    expect(gap.status).toBe(503);
+    expect(deleted.status).toBe(200);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+    expect(tombstone("sub_r5_gap")).toEqual({ account_id: accountId, cancel_confirmed_at: null });
+
+    const down = trackingPaddle({ fail: () => true });
+    expect((await sendPaddle(payload, { paddleClient: down })).status).toBe(503);
+    expect(tombstone("sub_r5_gap").cancel_confirmed_at).toBeNull();
+    const up = trackingPaddle();
+    expect((await sendPaddle(payload, { paddleClient: up })).status).toBe(200);
+    expect(up.canceled).toEqual(["sub_r5_gap"]);
+    expect(tombstone("sub_r5_gap").cancel_confirmed_at).toBe(now);
+  });
+
+  it("first webhook after the deletion finished: account and ticket gone, it cancels (503 while Paddle fails), then skips", async () => {
+    const email = "r5-after@example.com";
+    const { token, accountId } = await login(email);
+    await redeemedCheckout(token);
+    expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+    expect(count("checkout_tickets WHERE account_id = ?", accountId)).toBe(0);
+
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const transaction = paddleEventPayload("evt_r5_after_txn", "transaction.completed", {
+      id: "txn_r5_after", subscription_id: "sub_r5_after", status: "completed", customer_id: "ctm_r5_after",
+      customer: { email }, custom_data: { account_id: accountId },
+      billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+    });
+    const down = trackingPaddle({ fail: () => true });
+    expect((await sendPaddle(transaction, { paddleClient: down })).status).toBe(503);
+    expect(tombstone("sub_r5_after")).toBeNull();
+    const up = trackingPaddle();
+    expect((await sendPaddle(transaction, { paddleClient: up })).status).toBe(200);
+    expect(up.canceled).toEqual(["sub_r5_after"]);
+    expect(tombstone("sub_r5_after")).toEqual({ account_id: accountId, cancel_confirmed_at: now });
+    expect(count("accounts WHERE email = ?", email)).toBe(0);
+
+    const later = trackingPaddle();
+    const updated = paddleEventPayload("evt_r5_after_upd", "subscription.updated", {
+      id: "sub_r5_after", status: "active", customer_id: "ctm_r5_after", customer: { email }, custom_data: { account_id: accountId },
+    });
+    expect((await sendPaddle(updated, { paddleClient: later })).status).toBe(200);
+    expect(later.canceled).toEqual([]);
+  });
+
+  it("an event Paddle already reports canceled confirms without a call; an unknown account without a checkout is not canceled", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const client = trackingPaddle();
+    const canceled = paddleEventPayload("evt_r5_canceled", "subscription.canceled", {
+      id: "sub_r5_canceled", status: "canceled", customer_id: "ctm_r5_c", custom_data: { account_id: "gone-account" },
+    });
+    expect((await sendPaddle(canceled, { paddleClient: client })).status).toBe(200);
+    expect(tombstone("sub_r5_canceled")).toEqual({ account_id: "gone-account", cancel_confirmed_at: now });
+    // No checkout names an account: nothing proves it was deleted, so Paddle retries until one signs up.
+    const stranger = paddleEventPayload("evt_r5_stranger", "subscription.created", {
+      id: "sub_r5_stranger", status: "active", customer_id: "ctm_r5_s", customer: { email: "nobody@example.com" },
+    });
+    expect((await sendPaddle(stranger, { paddleClient: client })).status).toBe(503);
+    expect(client.canceled).toEqual([]);
+    expect(tombstone("sub_r5_stranger")).toBeNull();
+  });
+
+  it("a later tombstone write never clears a confirmed cancel; migrated tombstones count as confirmed", async () => {
+    const sql = readFileSync(new URL("../migrations/0006_cloud_share.sql", import.meta.url), "utf8");
+    expect(sql).toContain("ALTER TABLE deleted_paddle_subscriptions ADD COLUMN cancel_confirmed_at INTEGER");
+    const fresh = new DatabaseSync(":memory:");
+    const names = readdirSync(new URL("../migrations", import.meta.url)).filter((name) => name.endsWith(".sql")).sort();
+    for (const name of names.slice(0, -1)) fresh.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"));
+    fresh.prepare("INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at) VALUES ('sub_old', 'a', 'e', 5)").run();
+    fresh.exec(sql);
+    expect(fresh.prepare("SELECT cancel_confirmed_at FROM deleted_paddle_subscriptions").get().cancel_confirmed_at).toBe(5);
+
+    // The deletion batch's tombstone for a subscription the webhook confirmed keeps the confirmation.
+    const email = "r5-keep@example.com";
+    const { token, accountId } = await member(email);
+    markDeleting(accountId);
+    const client = trackingPaddle();
+    expect((await paddleSubscriptionCreated(email, "sub_r5_keep", "evt_r5_keep", { paddleClient: client })).status).toBe(200);
+    expect(tombstone("sub_r5_keep").cancel_confirmed_at).toBe(now);
+    const at = now;
+    now += 60;
+    expect((await call("/account", { method: "DELETE" }, token, { paddleClient: client })).status).toBe(200);
+    expect(client.canceled).toEqual(["sub_r5_keep"]);
+    expect(tombstone("sub_r5_keep").cancel_confirmed_at).toBe(at);
+  });
+});
+
+describe("revision 5: pending uploads are reclaimed only after 24 hours", () => {
+  it("cron runs before the bytes land: the row stays, the late booking fails, the object is reclaimed after 24 hours", async () => {
+    const { token, accountId } = await member("r5-pending@example.com");
+    let release;
+    let paused;
+    const reachedPut = new Promise((resolve) => { paused = resolve; });
+    r2.beforePut = () => { paused(); return new Promise((resolve) => { release = resolve; }); };
+    const uploading = upload(token, png());
+    await reachedPut;
+    r2.beforePut = null;
+    expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
+
+    // Two hours later the object has not landed. The row is younger than 24 hours, so the cron keeps it.
+    const early = await runScheduled(env, now + 2 * 3600);
+    expect(early.reclaimed).toBe(0);
+    expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
+
+    r2.failDeleteFor = `u/${accountId}/`;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    release();
+    expect((await uploading).status).toBe(409);
+    expect(r2.keysFor(accountId)).toHaveLength(1);
+    expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
+
+    r2.failDeleteFor = null;
+    const run = await runScheduled(env, now + DAY + 60);
+    expect(run.reclaimed).toBe(1);
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("pending_uploads")).toBe(0);
+  });
+
+  it("checks with HEAD first: an absent object needs no delete; a present one is deleted before its row goes", async () => {
+    const accountId = "r5-head";
+    const insert = env.DB.prepare("INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)");
+    insert.bind("absent", accountId, `u/${accountId}/absent/original`, now - DAY).run();
+    insert.bind("present", accountId, `u/${accountId}/present/original`, now - DAY).run();
+    r2.objects.set(`u/${accountId}/present/original`, { bytes: new Uint8Array([1]), httpMetadata: {} });
+    r2.failDeleteFor = `u/${accountId}/`;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await runScheduled(env, now)).reclaimed).toBe(1);
+    expect(env.DB.prepare("SELECT item_id FROM pending_uploads").all().results).toEqual([{ item_id: "present" }]);
+    r2.failDeleteFor = null;
+    expect((await runScheduled(env, now + 60)).reclaimed).toBe(1);
+    expect(r2.objects.size).toBe(0);
+    expect(count("pending_uploads")).toBe(0);
+  });
+
+  it("an upload whose row the reclaim removed records its key again when its own delete fails", async () => {
+    const { token, accountId } = await member("r5-rerecord@example.com");
+    r2.onPut = async () => {
+      env.DB.prepare("DELETE FROM pending_uploads WHERE account_id = ?").bind(accountId).run();
+      r2.failDeleteFor = `u/${accountId}/`;
+    };
+    const response = await upload(token, png());
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe("cloud_upload_expired");
+    expect(r2.keysFor(accountId)).toHaveLength(1);
+    expect(count("pending_uploads WHERE account_id = ?", accountId)).toBe(1);
+    r2.onPut = null;
+    r2.failDeleteFor = null;
+    expect((await runScheduled(env, now + DAY)).reclaimed).toBe(1);
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+  });
+});
+
+describe("revision 5: reads during a started purge", () => {
+  it("R2 emptied, the D1 batch fails, a renewal arrives: list, download, export, and every share door show nothing", async () => {
+    const session = await member("r5-hidden@example.com", START + DAY);
+    const item = await uploaded(session.token);
+    const link = await share(session.token, [item.id], { expires_in: "30d" });
+    now = START + DAY + 30 * DAY + 1;
+    env.DB.failBatch = (statements) => statements.some((statement) => String(statement.sql).includes("DELETE FROM share_packages WHERE account_id = ?1 AND"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    env.DB.failBatch = null;
+    expect(r2.keysFor(session.accountId)).toHaveLength(0);
+    expect(cloudRow(session.accountId).purge_started_at).toBe(now);
+    expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(1);
+
+    makeDesktopMember(session.accountId, now + 30 * DAY);
+    const list = await call("/cloud/items", {}, session.token);
+    expect(list.status).toBe(200);
+    expect((await list.json()).items).toEqual([]);
+    expect((await call(`/cloud/items/${item.id}/download`, {}, session.token)).status).toBe(404);
+    const exported = await call("/cloud/export", {}, session.token);
+    expect(exported.headers.get("x-missing-count") ?? "0").toBe("0");
+    const shares = await (await call("/cloud/shares", {}, session.token)).json();
+    expect(shares.shares).toEqual([]);
+    const bearer = { headers: { Authorization: `Bearer ${link.key}` } };
+    const slug = link.share.slug;
+    expect((await call(`/s/${slug}/manifest.json`, bearer)).status).toBe(404);
+    expect((await call(`/s/${slug}`, bearer)).status).toBe(404);
+    expect((await call(`/s/${slug}/items/${item.id}`, bearer)).status).toBe(404);
+    expect((await call(`/s/${slug}/download.zip`, bearer)).status).toBe(404);
+    const mcp = await mcpCall("tools/call", { name: "get_share_manifest", arguments: { url_or_slug: slug, key: link.key } });
+    expect(mcp.result.isError).toBe(true);
+
+    // The next run finishes, and with the purge done the account reads normally again.
+    expect((await runScheduled(env, now + 60)).purged).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(0);
+    expect(cloudRow(session.accountId).purge_started_at).toBeNull();
+    expect((await upload(session.token, png())).status).toBe(201);
+    expect((await (await call("/cloud/items", {}, session.token)).json()).items).toHaveLength(1);
+  });
+});
+
+describe("revision 5: checkout writes check deleting in the same statement", () => {
+  const afterDeletingCheck = (accountId) => hookedEnv(
+    (sql) => sql.includes("SELECT 1 AS deleting FROM cloud_accounts"),
+    async () => markDeleting(accountId),
+  );
+
+  it("a deletion mark written after the checkout's check still stops the ticket (409, no row)", async () => {
+    const { token, accountId } = await login("r5-checkout@example.com");
+    const response = await handleRequest(
+      request("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token),
+      afterDeletingCheck(accountId), () => now, { emailSender, paddleClient: paddle });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe("account_deleting");
+    expect(count("checkout_tickets WHERE account_id = ?", accountId)).toBe(0);
+  });
+
+  it("a deletion mark written after the redeem's check still stops the redeem (409, ticket unused)", async () => {
+    const { token, accountId } = await login("r5-redeem@example.com");
+    const { ticket } = await (await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token)).json();
+    const response = await handleRequest(
+      request("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket }) }),
+      afterDeletingCheck(accountId), () => now, { emailSender, paddleClient: paddle });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe("account_deleting");
+    expect(count("checkout_tickets WHERE account_id = ? AND used_at IS NOT NULL", accountId)).toBe(0);
+  });
+});
+
+describe("revision 5: MCP version header before notifications", () => {
+  it("refuses a notification that carries an unknown MCP-Protocol-Version", async () => {
+    const send = async (headers) => {
+      const response = await call("/mcp", {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        headers: { accept: "application/json, text/event-stream", ...headers },
+      });
+      return { status: response.status, body: response.status === 202 ? null : await response.json() };
+    };
+    const bad = await send({ "MCP-Protocol-Version": "1999-01-01" });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.code).toBe(-32600);
+    expect(bad.body.id).toBeNull();
+    expect((await send({ "MCP-Protocol-Version": "2025-06-18" })).status).toBe(202);
+    expect((await send({})).status).toBe(202);
+  });
+});
+
+describe("revision 5: Paddle reports a subscription already canceled", () => {
+  it("a refused cancel counts as done only when Paddle reads canceled or scheduled to cancel", async () => {
+    const reads = { sub_done: { status: "canceled" }, sub_sched: { status: "active", scheduled_change: { action: "cancel" } }, sub_live: { status: "active" } };
+    vi.stubGlobal("fetch", async (url, init) => {
+      const id = /subscriptions\/([^/]+)/.exec(String(url))[1];
+      if (init.method === "POST") return new Response("{}", { status: 400 });
+      return new Response(JSON.stringify({ data: reads[id] }), { status: 200 });
+    });
+    try {
+      const client = new FetchPaddleClient("key", "https://paddle.invalid");
+      await expect(client.cancelSubscription("sub_done")).resolves.toBeUndefined();
+      await expect(client.cancelSubscription("sub_sched")).resolves.toBeUndefined();
+      await expect(client.cancelSubscription("sub_live")).rejects.toThrow("HTTP 400");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

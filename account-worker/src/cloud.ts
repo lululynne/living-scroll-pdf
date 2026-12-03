@@ -25,6 +25,7 @@ import {
   isoOrNull,
   shareExpired,
   liveShareItems,
+  notPurgingSql,
   objectKey,
   publicApiOrigin,
   shareUrls,
@@ -358,8 +359,14 @@ async function uploadItem(
               EXISTS (SELECT 1 FROM accounts WHERE id = ?1) AS account`,
     ).bind(accountId, itemId).first<{ ours: number | null; account: number }>();
     if (Number(state?.ours ?? 0) !== 1) {
-      // The cron reclaim has taken (or already removed) the pending row. It owns that row; drop the object here too.
-      try { await bucket.delete(key); } catch { /* the reclaim deletes it */ }
+      // The cron reclaim has taken (or already removed) the pending row. Drop the object here too.
+      // If that fails and the row is already gone, record the key again so a later reclaim finds it.
+      try { await bucket.delete(key); } catch {
+        try {
+          await db.prepare("INSERT OR IGNORE INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)")
+            .bind(itemId, accountId, key, host.now).run();
+        } catch { /* nothing left to record it with */ }
+      }
       return host.json({ error: "cloud_upload_expired" }, 409);
     }
     // The pending row stays until the object is confirmed gone, so a failed delete is retried by the cron.
@@ -377,7 +384,8 @@ async function uploadItem(
 async function liveItems(db: D1Database, accountId: string): Promise<CloudItemRow[]> {
   const rows = await db.prepare(
     `SELECT id, account_id, title, bytes, sha256, crc32, content_type, width, height, created_at, deleted_at
-       FROM cloud_items WHERE account_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id`,
+       FROM cloud_items WHERE account_id = ?1 AND deleted_at IS NULL AND ${notPurgingSql("?1")}
+      ORDER BY created_at DESC, id`,
   ).bind(accountId).all<CloudItemRow>();
   return rows.results;
 }
@@ -385,7 +393,7 @@ async function liveItems(db: D1Database, accountId: string): Promise<CloudItemRo
 async function liveItem(db: D1Database, accountId: string, itemId: string): Promise<CloudItemRow | null> {
   return db.prepare(
     `SELECT id, account_id, title, bytes, sha256, crc32, content_type, width, height, created_at, deleted_at
-       FROM cloud_items WHERE id = ? AND account_id = ? AND deleted_at IS NULL`,
+       FROM cloud_items WHERE id = ?1 AND account_id = ?2 AND deleted_at IS NULL AND ${notPurgingSql("?2")}`,
   ).bind(itemId, accountId).first<CloudItemRow>();
 }
 
@@ -644,7 +652,7 @@ async function listShares(host: CloudHost, accountId: string, access: CloudAcces
             p.created_at, p.last_access_at, p.access_count,
             (SELECT COUNT(*) FROM share_items si JOIN cloud_items c ON c.id = si.item_id
               WHERE si.package_id = p.id AND c.deleted_at IS NULL) AS item_count
-       FROM share_packages p WHERE p.account_id = ? ORDER BY p.created_at DESC, p.id`,
+       FROM share_packages p WHERE p.account_id = ?1 AND ${notPurgingSql("?1")} ORDER BY p.created_at DESC, p.id`,
   ).bind(accountId).all<SharePackageRow & { item_count: number }>();
   return host.json({ shares: rows.results.map((row) => sharePayload(row, Number(row.item_count), access, host)) }, 200);
 }
@@ -877,11 +885,12 @@ export async function runCloudMaintenance(
 }
 
 /**
- * Pending uploads older than an hour, whether or not the account still exists.
- * Each row is first taken (reclaim_started_at), which makes a late booking of
- * that upload fail. A booked item keeps its object. Otherwise the object is
- * deleted and the row goes only once R2 confirms the object is absent; a
- * failed delete keeps the row for the next run.
+ * Pending uploads older than PENDING_UPLOAD_TTL_SECONDS (24 hours), whether or
+ * not the account still exists. Each row is first taken (reclaim_started_at),
+ * which makes a late booking of that upload fail. A booked item keeps its
+ * object. Otherwise R2 is asked (HEAD) whether the object exists; one that
+ * exists is deleted and checked again. The row goes only once R2 says the
+ * object is absent; a failed delete or check keeps the row for the next run.
  */
 async function reclaimPendingUploads(db: D1Database, bucket: R2Bucket, now: number): Promise<number> {
   const cutoff = now - PENDING_UPLOAD_TTL_SECONDS;
@@ -906,8 +915,10 @@ async function reclaimPendingUploads(db: D1Database, bucket: R2Bucket, now: numb
   for (const row of rows.results) {
     if (booked.has(row.item_id)) { done.push(row.item_id); continue; }
     try {
-      await bucket.delete(row.object_key);
-      if (await bucket.head(row.object_key)) throw new Error("object still present after delete");
+      if (await bucket.head(row.object_key)) {
+        await bucket.delete(row.object_key);
+        if (await bucket.head(row.object_key)) throw new Error("object still present after delete");
+      }
       done.push(row.item_id);
     } catch (error) {
       console.error(JSON.stringify({ kind: "cloud_pending_object_delete_failed", item_id: row.item_id, error: String(error) }));

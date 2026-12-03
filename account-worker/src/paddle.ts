@@ -35,11 +35,23 @@ export class FetchPaddleClient implements PaddleClient {
     return url;
   }
 
+  /**
+   * Resolves once Paddle has the subscription canceled or scheduled to cancel.
+   * A refused cancel (Paddle refuses one on a subscription already canceled)
+   * counts as done only when a fresh read of the subscription says so.
+   */
   async cancelSubscription(subscriptionId: string): Promise<void> {
-    await this.request(`/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`, {
-      method: "POST",
-      body: JSON.stringify({ effective_at: "next_billing_period" }),
-    });
+    const path = `/subscriptions/${encodeURIComponent(subscriptionId)}`;
+    try {
+      await this.request(`${path}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({ effective_at: "next_billing_period" }),
+      });
+    } catch (error) {
+      let current: Record<string, unknown>;
+      try { current = asRecord((await this.request(path, { method: "GET" })).data); } catch { throw error; }
+      if (!paddleCancelSettled(current)) throw error;
+    }
   }
 
   async getCustomerEmail(customerId: string): Promise<string | null> {
@@ -193,4 +205,10 @@ export function asRecord(value: unknown): Record<string, unknown> {
 
 export function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/** True when Paddle's subscription entity is canceled or has a cancel scheduled. */
+export function paddleCancelSettled(subscription: Record<string, unknown>): boolean {
+  return stringValue(subscription.status) === "canceled"
+    || stringValue(asRecord(subscription.scheduled_change).action) === "cancel";
 }

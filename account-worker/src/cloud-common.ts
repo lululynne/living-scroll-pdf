@@ -16,8 +16,12 @@ export const SHARE_LOCK_SECONDS = 15 * 60;
 export const SHARE_DOWNLOAD_TOKEN_SECONDS = 10 * 60;
 /** A cron purge claim older than this is treated as abandoned and may be taken again. */
 export const PURGE_CLAIM_STALE_SECONDS = 30 * 60;
-/** Pending uploads older than this are reclaimed by the cron. */
-export const PENDING_UPLOAD_TTL_SECONDS = 60 * 60;
+/**
+ * Pending uploads older than this are reclaimed by the cron. Far longer than
+ * any upload request can run, so the reclaim never races an upload whose
+ * bytes have not landed yet.
+ */
+export const PENDING_UPLOAD_TTL_SECONDS = 24 * 60 * 60;
 export const DEFAULT_PUBLIC_API_ORIGIN = "https://api.scroll.mymomentsmaker.com";
 
 export const SHARE_SLUG_PATTERN = /^[a-z2-7]{26}$/;
@@ -136,7 +140,7 @@ export async function liveShareItems(db: D1Database, packageId: string): Promise
   const rows = await db.prepare(
     `SELECT c.id, c.account_id, c.title, c.bytes, c.sha256, c.crc32, c.content_type, c.width, c.height, c.created_at, c.deleted_at
        FROM share_items si JOIN cloud_items c ON c.id = si.item_id
-      WHERE si.package_id = ? AND c.deleted_at IS NULL
+      WHERE si.package_id = ? AND c.deleted_at IS NULL AND ${notPurgingSql("c.account_id")}
       ORDER BY si.sort`,
   ).bind(packageId).all<CloudItemRow>();
   return rows.results;
@@ -177,6 +181,17 @@ export function cloudRowDeletes(db: D1Database, accountId: string): D1PreparedSt
     db.prepare("DELETE FROM cloud_items WHERE account_id = ?").bind(accountId),
     db.prepare("DELETE FROM cloud_accounts WHERE account_id = ?").bind(accountId),
   ];
+}
+
+/**
+ * SQL that is true unless a purge of the given account has started. Once the
+ * purge has started its objects may already be gone from R2, so every read
+ * (cloud list, download, export, shares) treats the account's items and
+ * shares as absent until the purge has finished. column is the SQL expression
+ * holding the account id.
+ */
+export function notPurgingSql(column: string): string {
+  return `NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ${column} AND purge_started_at IS NOT NULL)`;
 }
 
 /**
