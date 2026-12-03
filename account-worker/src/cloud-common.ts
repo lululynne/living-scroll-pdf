@@ -12,6 +12,12 @@ export const SHARE_COOKIE_TTL_SECONDS = 60 * 60;
 export const SHARE_FAIL_WINDOW_SECONDS = 10 * 60;
 export const SHARE_FAIL_LIMIT = 10;
 export const SHARE_LOCK_SECONDS = 15 * 60;
+/** Signed download links handed out by a ?key= manifest or MCP live this long. */
+export const SHARE_DOWNLOAD_TOKEN_SECONDS = 10 * 60;
+/** A cron purge claim older than this is treated as abandoned and may be taken again. */
+export const PURGE_CLAIM_STALE_SECONDS = 30 * 60;
+/** Pending uploads older than this are reclaimed by the cron. */
+export const PENDING_UPLOAD_TTL_SECONDS = 60 * 60;
 export const DEFAULT_PUBLIC_API_ORIGIN = "https://api.scroll.mymomentsmaker.com";
 
 export const SHARE_SLUG_PATTERN = /^[a-z2-7]{26}$/;
@@ -27,6 +33,9 @@ export type MembershipSnapshot = {
 };
 
 export type MembershipLookup = (accountId: string) => Promise<MembershipSnapshot | null>;
+
+/** Membership for many accounts in a fixed number of queries. Missing accounts map to null. */
+export type MembershipBatchLookup = (db: D1Database, accountIds: string[]) => Promise<Map<string, MembershipSnapshot | null>>;
 
 export type CloudState = "active" | "read_only" | "none";
 
@@ -141,21 +150,43 @@ export function normalizeShareKey(value: string): string {
 }
 
 /** D1 statements that remove every cloud and share row of an account. R2 objects are removed separately. */
-export function cloudRowDeletes(db: D1Database, accountId: string, includeSettings: boolean): D1PreparedStatement[] {
-  const statements = [
+export function cloudRowDeletes(db: D1Database, accountId: string): D1PreparedStatement[] {
+  return [
     db.prepare("DELETE FROM share_items WHERE package_id IN (SELECT id FROM share_packages WHERE account_id = ?)").bind(accountId),
     db.prepare("DELETE FROM share_items WHERE item_id IN (SELECT id FROM cloud_items WHERE account_id = ?)").bind(accountId),
-    db.prepare("DELETE FROM share_key_failures WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?)").bind(accountId),
     db.prepare("DELETE FROM share_locks WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?)").bind(accountId),
     db.prepare("DELETE FROM share_packages WHERE account_id = ?").bind(accountId),
     db.prepare("DELETE FROM cloud_items WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM pending_uploads WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM cloud_accounts WHERE account_id = ?").bind(accountId),
   ];
-  statements.push(includeSettings
-    ? db.prepare("DELETE FROM cloud_accounts WHERE account_id = ?").bind(accountId)
-    : db.prepare(
-      "UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL WHERE account_id = ?",
-    ).bind(accountId));
-  return statements;
+}
+
+/**
+ * SQL that is true while cloud writes for account ?1 must be refused:
+ * account deletion has started, or a fresh cron purge claim holds it.
+ * ?2 is the oldest purge_claimed_at that still counts (now - 30 minutes).
+ */
+export const CLOUD_FROZEN_SQL = `EXISTS (SELECT 1 FROM cloud_accounts
+   WHERE account_id = ?1 AND (deleting_at IS NOT NULL OR purge_claimed_at > ?2))`;
+
+export async function cloudWritesFrozen(db: D1Database, accountId: string, now: number): Promise<boolean> {
+  const row = await db.prepare(`SELECT ${CLOUD_FROZEN_SQL} AS frozen`)
+    .bind(accountId, now - PURGE_CLAIM_STALE_SECONDS).first<{ frozen: number }>();
+  return Number(row?.frozen ?? 0) === 1;
+}
+
+/** Renewal or restored membership: drop any cron purge claim so the cleanup stops. */
+export async function releasePurgeClaim(db: D1Database, accountId: string): Promise<void> {
+  await db.prepare("UPDATE cloud_accounts SET purge_claimed_at = NULL WHERE account_id = ? AND purge_claimed_at IS NOT NULL")
+    .bind(accountId).run();
+}
+
+/** Deletes the given R2 keys, 1000 per call. */
+export async function deleteObjects(bucket: R2Bucket, keys: string[]): Promise<void> {
+  for (let offset = 0; offset < keys.length; offset += 1000) {
+    await bucket.delete(keys.slice(offset, offset + 1000));
+  }
 }
 
 /** Deletes every R2 object under u/<account_id>/. */
@@ -172,4 +203,28 @@ export async function purgeAccountObjects(bucket: R2Bucket, accountId: string): 
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return removed;
+}
+
+/** True when no R2 object is left under u/<account_id>/. */
+export async function accountPrefixEmpty(bucket: R2Bucket, accountId: string): Promise<boolean> {
+  const page = await bucket.list({ prefix: accountPrefix(accountId), limit: 1 });
+  return page.objects.length === 0;
+}
+
+/** Every R2 key under u/<account_id>/. */
+export async function accountObjectKeys(bucket: R2Bucket, accountId: string): Promise<Set<string>> {
+  const keys = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: accountPrefix(accountId), cursor, limit: 1000 });
+    for (const object of page.objects) keys.add(object.key);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return keys;
+}
+
+export function chunks<T>(values: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let offset = 0; offset < values.length; offset += size) out.push(values.slice(offset, offset + size));
+  return out;
 }

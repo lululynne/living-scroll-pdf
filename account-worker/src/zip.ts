@@ -36,6 +36,9 @@ export type ZipEntry = {
   open: () => Promise<ReadableStream<Uint8Array> | null>;
 };
 
+/** A small in-memory entry written after all others, for example a report of missing files. */
+export type ZipTrailer = { name: string; bytes: Uint8Array; modifiedAt: number };
+
 export const ZIP_MAX_BYTES = 0xffff_fffe;
 export const ZIP_MAX_ENTRIES = 0xfffe;
 
@@ -115,13 +118,15 @@ export function uniqueZipNames(names: string[]): string[] {
   });
 }
 
-export function zipStream(entries: ZipEntry[]): ReadableStream<Uint8Array> {
+/** `trailer` runs once after every entry has been opened, so it can report entries that were skipped. */
+export function zipStream(entries: ZipEntry[], trailer?: () => ZipTrailer | null): ReadableStream<Uint8Array> {
   const central: Uint8Array[] = [];
   let offset = 0;
   let index = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let remaining = 0;
   let finished = false;
+  let trailerDone = false;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       while (true) {
@@ -151,6 +156,22 @@ export function zipStream(entries: ZipEntry[]): ReadableStream<Uint8Array> {
           remaining = entry.size;
           controller.enqueue(header);
           return;
+        }
+        if (!trailerDone) {
+          trailerDone = true;
+          const extra = trailer?.() ?? null;
+          if (extra) {
+            const entry: ZipEntry = {
+              name: extra.name, size: extra.bytes.length, crc32: crc32(extra.bytes), modifiedAt: extra.modifiedAt, open: async () => null,
+            };
+            const name = encoder.encode(entry.name);
+            const header = localHeader(name, entry);
+            central.push(centralHeader(name, entry, offset));
+            offset += header.length + extra.bytes.length;
+            controller.enqueue(header);
+            controller.enqueue(extra.bytes);
+            return;
+          }
         }
         if (!finished) {
           finished = true;

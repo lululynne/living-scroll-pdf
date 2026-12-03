@@ -7,29 +7,37 @@ import {
   CLOUD_MAX_FILE_BYTES,
   CLOUD_NOTICE_1D_SECONDS,
   CLOUD_NOTICE_7D_SECONDS,
+  CLOUD_FROZEN_SQL,
+  PENDING_UPLOAD_TTL_SECONDS,
+  PURGE_CLAIM_STALE_SECONDS,
   SHARE_FAIL_WINDOW_SECONDS,
   SHARE_MAX_ITEMS,
   SHARE_SECRET_BYTES,
   SHARE_SLUG_BYTES,
+  accountObjectKeys,
+  chunks,
   cloudAccessFrom,
-  cloudRowDeletes,
+  cloudWritesFrozen,
   contentDisposition,
+  deleteObjects,
   downloadName,
   groupKey,
   isoOrNull,
   liveShareItems,
   objectKey,
   publicApiOrigin,
-  purgeAccountObjects,
   shareUrls,
   type CloudAccess,
   type CloudContentType,
   type CloudItemRow,
+  type MembershipBatchLookup,
   type MembershipLookup,
   type SharePackageRow,
   cleanTitle,
 } from "./cloud-common";
 import { ZIP_MAX_BYTES, ZIP_MAX_ENTRIES, crc32Final, crc32Update, uniqueZipNames, zipStream } from "./zip";
+
+const MISSING_FILES_NAME = "缺失文件.txt";
 
 const HEAD_PROBE_BYTES = 256 * 1024;
 
@@ -122,6 +130,10 @@ async function usagePayload(db: D1Database, accountId: string, access: CloudAcce
   };
 }
 
+function frozen(host: CloudHost): Response {
+  return host.json({ error: "cloud_account_frozen" }, 409);
+}
+
 function quotaExceeded(host: CloudHost, usage: Usage, needed: number): Response {
   return host.json({ error: "cloud_quota_exceeded", used_bytes: usage.used, quota_bytes: usage.quota, needed_bytes: needed }, 413);
 }
@@ -206,6 +218,8 @@ async function uploadItem(
   if (length > CLOUD_MAX_FILE_BYTES) return host.json({ error: "cloud_file_too_large", max_bytes: CLOUD_MAX_FILE_BYTES }, 413);
   if (length === 0 || !request.body) return host.json({ error: "cloud_empty_file" }, 400);
   const db = host.env.DB;
+  // Account deletion or a cron purge freezes every cloud write.
+  if (await cloudWritesFrozen(db, accountId, host.now)) return frozen(host);
   const before = await usageOf(db, accountId);
   if (before.used + length > before.quota) return quotaExceeded(host, before, length);
 
@@ -228,6 +242,20 @@ async function uploadItem(
 
   const itemId = crypto.randomUUID();
   const key = objectKey(accountId, itemId, "original");
+  const staleClaim = host.now - PURGE_CLAIM_STALE_SECONDS;
+  // Recorded before the R2 put, so an object whose booking never lands is still found by the cron.
+  const pending = await db.prepare(
+    `INSERT INTO pending_uploads (item_id, account_id, object_key, created_at)
+     SELECT ?3, ?1, ?4, ?5 WHERE NOT ${CLOUD_FROZEN_SQL}`,
+  ).bind(accountId, staleClaim, itemId, key, host.now).run();
+  if ((pending.meta.changes ?? 0) !== 1) {
+    if (!ended) { try { await reader.cancel(); } catch { /* discarded */ } }
+    return frozen(host);
+  }
+  const dropUpload = async (): Promise<void> => {
+    try { await bucket.delete(key); } catch { /* the cron retries from pending_uploads */ return; }
+    try { await db.prepare("DELETE FROM pending_uploads WHERE item_id = ?").bind(itemId).run(); } catch { /* reclaimed later */ }
+  };
   // Workers exposes DigestStream on crypto; the WebWorker lib type does not list it.
   const Digest = (crypto as unknown as { DigestStream: typeof DigestStream }).DigestStream;
   const digest = new Digest("SHA-256");
@@ -279,29 +307,51 @@ async function uploadItem(
       bucket.put(key, fixed.readable, { httpMetadata: { contentType } }),
     ]);
   } catch {
-    try { await bucket.delete(key); } catch { /* best effort */ }
+    await dropUpload();
     return host.json({ error: "cloud_upload_incomplete" }, 400);
   }
   if (total !== length) {
-    await bucket.delete(key);
+    await dropUpload();
     return host.json({ error: "cloud_upload_incomplete" }, 400);
+  }
+  // Deletion or a purge may have started while the bytes were streaming.
+  if (await cloudWritesFrozen(db, accountId, host.now)) {
+    await dropUpload();
+    return frozen(host);
   }
   const sha256 = hex(await digest.digest);
   const { width, height } = imageSize(contentType, concat(probe, probeBytes));
   const title = cleanTitle(url.searchParams.get("title"), "未命名");
   const now = host.now;
   // Book the real byte count in one statement so two parallel uploads cannot both pass the quota.
-  const inserted = await db.prepare(
-    `INSERT INTO cloud_items (id, account_id, title, bytes, sha256, crc32, content_type, width, height, created_at)
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      WHERE (SELECT COALESCE(SUM(bytes), 0) FROM cloud_items WHERE account_id = ? AND deleted_at IS NULL) + ?
-            <= COALESCE((SELECT quota_bytes FROM cloud_accounts WHERE account_id = ?), ?)`,
-  ).bind(
-    itemId, accountId, title, total, sha256, crc32Final(crc), contentType, width, height, now,
-    accountId, total, accountId, CLOUD_DEFAULT_QUOTA_BYTES,
-  ).run();
+  // The same statement refuses a frozen or already removed account; the pending row goes in the same batch.
+  let inserted: D1Result;
+  try {
+    [inserted] = await db.batch([
+      db.prepare(
+        `INSERT INTO cloud_items (id, account_id, title, bytes, sha256, crc32, content_type, width, height, created_at)
+         SELECT ?3, ?1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+          WHERE NOT ${CLOUD_FROZEN_SQL}
+            AND EXISTS (SELECT 1 FROM accounts WHERE id = ?1)
+            AND (SELECT COALESCE(SUM(bytes), 0) FROM cloud_items WHERE account_id = ?1 AND deleted_at IS NULL) + ?5
+                <= COALESCE((SELECT quota_bytes FROM cloud_accounts WHERE account_id = ?1), ?12)`,
+      ).bind(
+        accountId, staleClaim, itemId, title, total, sha256, crc32Final(crc), contentType, width, height, now, CLOUD_DEFAULT_QUOTA_BYTES,
+      ),
+      db.prepare("DELETE FROM pending_uploads WHERE item_id = ?").bind(itemId),
+    ]);
+  } catch (error) {
+    // Unknown outcome. Drop the object only when D1 shows the row was not booked; otherwise the cron decides.
+    try {
+      const booked = await db.prepare("SELECT 1 AS booked FROM cloud_items WHERE id = ?").bind(itemId).first();
+      if (!booked) await dropUpload();
+    } catch { /* pending_uploads keeps it for the cron */ }
+    console.error(JSON.stringify({ kind: "cloud_upload_booking_failed", error: String(error) }));
+    return host.json({ error: "cloud_upload_failed" }, 500);
+  }
   if ((inserted.meta.changes ?? 0) !== 1) {
-    await bucket.delete(key);
+    try { await bucket.delete(key); } catch { /* pending row is gone; the account purge removes the prefix */ }
+    if (await cloudWritesFrozen(db, accountId, host.now)) return frozen(host);
     return quotaExceeded(host, await usageOf(db, accountId), total);
   }
   const row: CloudItemRow = {
@@ -370,23 +420,59 @@ async function deleteItem(host: CloudHost, bucket: R2Bucket, accountId: string, 
   return host.json({ ok: true, usage: await usagePayload(db, accountId, access) }, 200);
 }
 
-/** Streams a stored zip of the given rows. Objects missing from R2 are skipped. */
-export function zipResponse(
+export type ZipOutcome = Response | "too_large" | "all_missing";
+
+function missingFilesText(rows: CloudItemRow[]): string {
+  return [
+    "以下文件在云空间里有记录，但原件已经找不到，没有放进这个 zip：",
+    "",
+    ...rows.map((row) => `${row.title}（id: ${row.id}）`),
+    "",
+  ].join("\r\n");
+}
+
+/**
+ * Streams a stored zip of the given rows. Rows whose original is missing from
+ * R2 are listed in 缺失文件.txt at the zip root and counted in X-Missing-Count.
+ * Every row missing gives "all_missing".
+ */
+export async function zipResponse(
   bucket: R2Bucket,
   rows: CloudItemRow[],
   filename: string,
   headers: Record<string, string>,
-): Response | null {
+  now: number,
+): Promise<ZipOutcome> {
   const total = rows.reduce((sum, row) => sum + row.bytes, 0);
-  if (rows.length > ZIP_MAX_ENTRIES || total > ZIP_MAX_BYTES) return null;
-  const names = uniqueZipNames(rows.map((row) => downloadName(row.title, row.content_type)));
-  const stream = zipStream(rows.map((row, index) => ({
+  if (rows.length + 1 > ZIP_MAX_ENTRIES || total > ZIP_MAX_BYTES) return "too_large";
+  // One list per 1000 objects instead of a HEAD per item.
+  const present = new Set<string>();
+  for (const accountId of new Set(rows.map((row) => row.account_id))) {
+    for (const key of await accountObjectKeys(bucket, accountId)) present.add(key);
+  }
+  const missing = rows.filter((row) => !present.has(objectKey(row.account_id, row.id, "original")));
+  if (rows.length > 0 && missing.length === rows.length) return "all_missing";
+  const available = rows.filter((row) => present.has(objectKey(row.account_id, row.id, "original")));
+  // Reserve the report name first so no file can take it.
+  const names = uniqueZipNames([MISSING_FILES_NAME, ...available.map((row) => downloadName(row.title, row.content_type))]).slice(1);
+  const vanished: CloudItemRow[] = [];
+  const stream = zipStream(available.map((row, index) => ({
     name: names[index],
     size: row.bytes,
     crc32: row.crc32,
     modifiedAt: row.created_at,
-    open: async () => (await bucket.get(objectKey(row.account_id, row.id, "original")))?.body ?? null,
-  })));
+    open: async () => {
+      const body = (await bucket.get(objectKey(row.account_id, row.id, "original")))?.body ?? null;
+      // Removed between the listing and the read: report it in the same file.
+      if (!body) vanished.push(row);
+      return body;
+    },
+  })), () => {
+    const lost = [...missing, ...vanished];
+    return lost.length === 0
+      ? null
+      : { name: MISSING_FILES_NAME, bytes: new TextEncoder().encode(missingFilesText(lost)), modifiedAt: now };
+  });
   return new Response(stream, {
     status: 200,
     headers: {
@@ -394,6 +480,8 @@ export function zipResponse(
       "content-type": "application/zip",
       "content-disposition": contentDisposition("attachment", filename),
       "cache-control": "private, no-store",
+      "x-missing-count": String(missing.length),
+      "access-control-expose-headers": "X-Missing-Count",
     },
   });
 }
@@ -401,8 +489,10 @@ export function zipResponse(
 async function exportAll(host: CloudHost, bucket: R2Bucket, accountId: string): Promise<Response> {
   const rows = await liveItems(host.env.DB, accountId);
   const day = new Date(host.now * 1000).toISOString().slice(0, 10).replaceAll("-", "");
-  return zipResponse(bucket, rows, `living-scroll-cloud-${day}.zip`, host.corsHeaders)
-    ?? host.json({ error: "cloud_export_too_large" }, 413);
+  const outcome = await zipResponse(bucket, rows, `living-scroll-cloud-${day}.zip`, host.corsHeaders, host.now);
+  if (outcome === "too_large") return host.json({ error: "cloud_export_too_large" }, 413);
+  if (outcome === "all_missing") return host.json({ error: "cloud_export_files_missing", missing_count: rows.length }, 502);
+  return outcome;
 }
 
 function shareStatus(row: SharePackageRow, access: CloudAccess, now: number): string {
@@ -455,9 +545,8 @@ export function shareCopyTexts(
     `分享链接：${url}`,
     `密钥：${key}`,
     `取法：能用 MCP 就连 ${mcpUrl} ，调用 get_share_manifest(url_or_slug="${url}", key="${key}") 拿到清单，再用 get_share_item(url_or_slug, key, item_id) 逐个读取；`,
-    `不能用 MCP 时：能带请求头的客户端，建议 GET ${manifestUrl} 并带请求头 Authorization: Bearer ${key}（密钥不会出现在网址里）；`,
-    `只能打开网址的，再用 ${manifestUrl}?key=${key} 。`,
-    `manifest 是 JSON，先 GET 它，再按每个条目的 download_url 下载原文件。`,
+    `不能用 MCP 时：能带请求头的客户端，建议 GET ${manifestUrl} 并带请求头 Authorization: Bearer ${key}（密钥不会出现在网址里），再带同样的请求头按每个条目的 download_url 下载原文件；`,
+    `只能打开网址的，再用 ${manifestUrl}?key=${key} ，这时清单里的 download_url 自带 10 分钟有效的下载令牌，过期请重新取清单。`,
     `${expiryText(expiresAt)}。`,
   ].join("\n");
   return { copy_for_people: people, copy_for_ai: ai };
@@ -478,6 +567,7 @@ async function readBody(request: Request): Promise<Record<string, unknown> | nul
 
 async function createShare(request: Request, host: CloudHost, accountId: string, access: CloudAccess): Promise<Response> {
   if (access.state !== "active") return host.json({ error: "cloud_read_only", grace_ends_at: isoOrNull(access.graceEndsAt) }, 403);
+  if (await cloudWritesFrozen(host.env.DB, accountId, host.now)) return frozen(host);
   const body = await readBody(request);
   const rawIds = Array.isArray(body?.item_ids) ? body.item_ids : null;
   if (!rawIds || rawIds.length === 0 || rawIds.length > SHARE_MAX_ITEMS || rawIds.some((id) => typeof id !== "string" || id.length > 100)) {
@@ -553,76 +643,265 @@ async function revokeShare(host: CloudHost, accountId: string, shareId: string):
   return host.json({ ok: true }, 200);
 }
 
-export type MaintenanceResult = { checked: number; purged: number; notices: number };
+export type MaintenanceResult = {
+  /** Accounts looked at in this run. */
+  checked: number;
+  purged: number;
+  notices: number;
+  /** Accounts or reminders that failed and were skipped; they are retried on a later run. */
+  failed: number;
+  /** Pending uploads older than an hour that were cleaned up. */
+  reclaimed: number;
+  /** D1 statements this run used. */
+  queries: number;
+  /** True when the cursor reached the last account and starts over next run. */
+  wrapped: boolean;
+};
+
+const MAINTENANCE_PAGE = 100;
+/** Workers allow 1000 D1 queries per invocation. Keep a margin. */
+const MAINTENANCE_QUERY_BUDGET = 900;
+/** Upper bound of D1 statements one account can use (a purge uses 12, 13 when it fails and releases). */
+const MAINTENANCE_ACCOUNT_COST = 16;
+const MAINTENANCE_CURSOR = "account_cursor";
+
+/** Wraps a D1 binding and counts every statement run on it, batch members included. */
+export function countingD1(inner: D1Database): { db: D1Database; count: () => number } {
+  let count = 0;
+  const unwrap = new WeakMap<object, D1PreparedStatement>();
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const wrapped = {
+      bind: (...values: unknown[]) => wrap(statement.bind(...values)),
+      first: (column?: string) => { count += 1; return column === undefined ? statement.first() : statement.first(column); },
+      run: () => { count += 1; return statement.run(); },
+      all: () => { count += 1; return statement.all(); },
+      raw: (options?: { columnNames?: boolean }) => { count += 1; return statement.raw(options as { columnNames: true }); },
+    };
+    unwrap.set(wrapped, statement);
+    return wrapped as unknown as D1PreparedStatement;
+  };
+  const db = {
+    prepare: (sql: string) => wrap(inner.prepare(sql)),
+    batch: (statements: D1PreparedStatement[]) => {
+      count += statements.length;
+      return inner.batch(statements.map((statement) => unwrap.get(statement) ?? statement));
+    },
+    exec: (sql: string) => { count += 1; return inner.exec(sql); },
+  };
+  return { db: db as unknown as D1Database, count: () => count };
+}
 
 /**
- * Cron Trigger body. For each account that still has cloud data:
- * active members clear old reminder marks; lapsed accounts inside the 30 day
- * grace get a 7 day and a 1 day reminder mark; accounts past grace lose every
- * R2 object, cloud item, and share package.
+ * Cron Trigger body. Walks accounts with cloud data in account_id order,
+ * at most 100 per run, resuming from a cursor stored in D1:
+ * active members clear old reminder and claim marks; lapsed accounts inside
+ * the 30 day grace get a 7 day and a 1 day reminder (sent first, marked
+ * after); accounts past grace are claimed, checked again, and purged within
+ * the claimed scope. One account failing is logged and skipped.
  */
 export async function runCloudMaintenance(
   env: Env,
   now: number,
-  membership: MembershipLookup,
+  membershipMany: MembershipBatchLookup,
   notifier: CloudNotifier,
-  limit = 500,
 ): Promise<MaintenanceResult> {
-  const db = env.DB;
-  await db.batch([
-    db.prepare("DELETE FROM share_key_failures WHERE failed_at <= ?").bind(now - SHARE_FAIL_WINDOW_SECONDS),
-    db.prepare("DELETE FROM share_locks WHERE locked_until <= ?").bind(now),
-  ]);
-  const accounts = await db.prepare(
-    `SELECT account_id FROM cloud_items WHERE deleted_at IS NULL
-     UNION SELECT account_id FROM share_packages
-     LIMIT ?`,
-  ).bind(limit).all<{ account_id: string }>();
-  const result: MaintenanceResult = { checked: 0, purged: 0, notices: 0 };
-  for (const { account_id: accountId } of accounts.results) {
-    result.checked += 1;
-    const snapshot = await membership(accountId);
-    const access = cloudAccessFrom(snapshot, now);
-    if (access.state === "active") {
-      await db.prepare(
-        `UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL, updated_at = ?
-          WHERE account_id = ? AND notice_grace_ends_at IS NOT NULL`,
-      ).bind(now, accountId).run();
-      continue;
-    }
-    if (access.state === "none") {
-      if (env.SCROLL_CLOUD) await purgeAccountObjects(env.SCROLL_CLOUD, accountId);
-      else continue; // Never drop rows while their objects cannot be removed.
-      await db.batch(cloudRowDeletes(db, accountId, false));
-      result.purged += 1;
-      continue;
-    }
-    const graceEndsAt = access.graceEndsAt ?? now;
-    const marks = await db.prepare(
-      "SELECT notice_grace_ends_at, notice_7d_at, notice_1d_at FROM cloud_accounts WHERE account_id = ?",
-    ).bind(accountId).first<{ notice_grace_ends_at: number | null; notice_7d_at: number | null; notice_1d_at: number | null }>();
-    const samePeriod = marks?.notice_grace_ends_at === graceEndsAt;
-    let notice7 = samePeriod ? marks?.notice_7d_at ?? null : null;
-    let notice1 = samePeriod ? marks?.notice_1d_at ?? null : null;
-    const remaining = graceEndsAt - now;
-    const due: Array<"7d" | "1d"> = [];
-    if (remaining <= CLOUD_NOTICE_7D_SECONDS && notice7 === null) { notice7 = now; due.push("7d"); }
-    if (remaining <= CLOUD_NOTICE_1D_SECONDS && notice1 === null) { notice1 = now; due.push("1d"); }
-    if (due.length === 0 && samePeriod) continue;
-    await db.prepare(
-      `INSERT INTO cloud_accounts (account_id, quota_bytes, notice_grace_ends_at, notice_7d_at, notice_1d_at, updated_at)
-       VALUES (?, NULL, ?, ?, ?, ?)
-       ON CONFLICT(account_id) DO UPDATE SET
-         notice_grace_ends_at = excluded.notice_grace_ends_at,
-         notice_7d_at = excluded.notice_7d_at,
-         notice_1d_at = excluded.notice_1d_at,
-         updated_at = excluded.updated_at`,
-    ).bind(accountId, graceEndsAt, notice7, notice1, now).run();
-    for (const stage of due) {
-      await notifier.notifyCloudExpiry({ accountId, email: snapshot?.email ?? "", stage, deleteAt: graceEndsAt });
-      result.notices += 1;
+  const counter = countingD1(env.DB);
+  const db = counter.db;
+  const bucket = env.SCROLL_CLOUD;
+  const result: MaintenanceResult = { checked: 0, purged: 0, notices: 0, failed: 0, reclaimed: 0, queries: 0, wrapped: false };
+  await db.prepare("DELETE FROM share_locks WHERE locked_until <= ?1 AND window_started_at <= ?2")
+    .bind(now, now - SHARE_FAIL_WINDOW_SECONDS).run();
+  if (bucket) {
+    try { result.reclaimed = await reclaimPendingUploads(db, bucket, now); } catch (error) {
+      result.failed += 1;
+      console.error(JSON.stringify({ kind: "cloud_pending_reclaim_failed", error: String(error) }));
     }
   }
+  const cursor = (await db.prepare("SELECT value FROM cloud_maintenance_state WHERE name = ?")
+    .bind(MAINTENANCE_CURSOR).first<{ value: string }>())?.value ?? "";
+  // Soft-deleted items count too, so an account whose items were all deleted is still cleaned up.
+  const page = await db.prepare(
+    `SELECT account_id FROM (
+       SELECT account_id FROM cloud_items
+       UNION SELECT account_id FROM share_packages
+       UNION SELECT account_id FROM pending_uploads
+       UNION SELECT account_id FROM cloud_accounts WHERE purge_claimed_at IS NOT NULL
+     ) WHERE account_id > ? ORDER BY account_id LIMIT ?`,
+  ).bind(cursor, MAINTENANCE_PAGE).all<{ account_id: string }>();
+  const ids = page.results.map((row) => row.account_id);
+  const memberships = ids.length > 0 ? await membershipMany(db, ids) : new Map();
+  type Marks = { account_id: string; notice_grace_ends_at: number | null; notice_7d_at: number | null; notice_1d_at: number | null; purge_claimed_at: number | null };
+  const marks = new Map<string, Marks>();
+  for (const part of chunks(ids, 50)) {
+    const rows = await db.prepare(
+      `SELECT account_id, notice_grace_ends_at, notice_7d_at, notice_1d_at, purge_claimed_at
+         FROM cloud_accounts WHERE account_id IN (${part.map(() => "?").join(", ")})`,
+    ).bind(...part).all<Marks>();
+    for (const row of rows.results) marks.set(row.account_id, row);
+  }
+  const activeWithMarks = ids.filter((id) => {
+    const mark = marks.get(id);
+    return memberships.get(id)?.active && mark && (mark.notice_grace_ends_at !== null || mark.purge_claimed_at !== null);
+  });
+  for (const part of chunks(activeWithMarks, 50)) {
+    await db.prepare(
+      `UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL, purge_claimed_at = NULL, updated_at = ?
+        WHERE account_id IN (${part.map(() => "?").join(", ")})`,
+    ).bind(now, ...part).run();
+  }
+
+  let last = cursor;
+  let stopped = false;
+  for (const accountId of ids) {
+    // Leave room for this account and the cursor write.
+    if (counter.count() + MAINTENANCE_ACCOUNT_COST + 1 > MAINTENANCE_QUERY_BUDGET) { stopped = true; break; }
+    result.checked += 1;
+    try {
+      const snapshot = memberships.get(accountId) ?? null;
+      // No account row: only orphaned pending uploads, which the reclaim above handles.
+      if (!snapshot) continue;
+      const access = cloudAccessFrom(snapshot, now);
+      if (access.state === "active") continue;
+      if (access.state === "none") {
+        if (!bucket) continue; // Never drop rows while their objects cannot be removed.
+        if (await purgeLapsedAccount(db, bucket, accountId, now, membershipMany)) result.purged += 1;
+        continue;
+      }
+      const graceEndsAt = access.graceEndsAt ?? now;
+      const mark = marks.get(accountId);
+      const samePeriod = mark?.notice_grace_ends_at === graceEndsAt;
+      let notice7 = samePeriod ? mark?.notice_7d_at ?? null : null;
+      let notice1 = samePeriod ? mark?.notice_1d_at ?? null : null;
+      const remaining = graceEndsAt - now;
+      const due: Array<"7d" | "1d"> = [];
+      if (remaining <= CLOUD_NOTICE_7D_SECONDS && notice7 === null) due.push("7d");
+      if (remaining <= CLOUD_NOTICE_1D_SECONDS && notice1 === null) due.push("1d");
+      let sent = 0;
+      // Send first, mark after: a failed send leaves the stage unmarked for the next run.
+      for (const stage of due) {
+        try {
+          await notifier.notifyCloudExpiry({ accountId, email: snapshot.email, stage, deleteAt: graceEndsAt });
+        } catch (error) {
+          result.failed += 1;
+          console.error(JSON.stringify({ kind: "cloud_expiry_notice_failed", account_id: accountId, stage, error: String(error) }));
+          continue;
+        }
+        sent += 1;
+        result.notices += 1;
+        if (stage === "7d") notice7 = now;
+        else notice1 = now;
+      }
+      if (sent === 0 && samePeriod) continue;
+      await db.prepare(
+        `INSERT INTO cloud_accounts (account_id, quota_bytes, notice_grace_ends_at, notice_7d_at, notice_1d_at, updated_at)
+         VALUES (?, NULL, ?, ?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           notice_grace_ends_at = excluded.notice_grace_ends_at,
+           notice_7d_at = excluded.notice_7d_at,
+           notice_1d_at = excluded.notice_1d_at,
+           updated_at = excluded.updated_at`,
+      ).bind(accountId, graceEndsAt, notice7, notice1, now).run();
+    } catch (error) {
+      result.failed += 1;
+      console.error(JSON.stringify({ kind: "cloud_maintenance_account_failed", account_id: accountId, error: String(error) }));
+    } finally {
+      last = accountId;
+    }
+  }
+  result.wrapped = !stopped && ids.length < MAINTENANCE_PAGE;
+  await db.prepare(
+    `INSERT INTO cloud_maintenance_state (name, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).bind(MAINTENANCE_CURSOR, result.wrapped ? "" : last, now).run();
+  result.queries = counter.count();
   return result;
 }
 
+/** Pending uploads older than an hour: drop the object unless its cloud_items row exists, then the row. */
+async function reclaimPendingUploads(db: D1Database, bucket: R2Bucket, now: number): Promise<number> {
+  const rows = await db.prepare(
+    "SELECT item_id, object_key FROM pending_uploads WHERE created_at <= ? ORDER BY created_at LIMIT 100",
+  ).bind(now - PENDING_UPLOAD_TTL_SECONDS).all<{ item_id: string; object_key: string }>();
+  if (rows.results.length === 0) return 0;
+  const booked = new Set<string>();
+  const ids = rows.results.map((row) => row.item_id);
+  for (const part of chunks(ids, 50)) {
+    const found = await db.prepare(`SELECT id FROM cloud_items WHERE id IN (${part.map(() => "?").join(", ")})`)
+      .bind(...part).all<{ id: string }>();
+    for (const row of found.results) booked.add(row.id);
+  }
+  await deleteObjects(bucket, rows.results.filter((row) => !booked.has(row.item_id)).map((row) => row.object_key));
+  for (const part of chunks(ids, 50)) {
+    await db.prepare(`DELETE FROM pending_uploads WHERE item_id IN (${part.map(() => "?").join(", ")})`).bind(...part).run();
+  }
+  return rows.results.length;
+}
+
+/**
+ * Claim, check again, delete within the claim. Renewal paths clear
+ * purge_claimed_at, so every D1 delete is guarded by the claim still being held.
+ */
+async function purgeLapsedAccount(
+  db: D1Database,
+  bucket: R2Bucket,
+  accountId: string,
+  now: number,
+  membershipMany: MembershipBatchLookup,
+): Promise<boolean> {
+  const claim = await db.prepare(
+    `INSERT INTO cloud_accounts (account_id, quota_bytes, updated_at, purge_claimed_at) VALUES (?1, NULL, ?2, ?2)
+     ON CONFLICT(account_id) DO UPDATE SET purge_claimed_at = excluded.purge_claimed_at, updated_at = excluded.updated_at
+      WHERE cloud_accounts.purge_claimed_at IS NULL OR cloud_accounts.purge_claimed_at <= ?3`,
+  ).bind(accountId, now, now - PURGE_CLAIM_STALE_SECONDS).run();
+  if ((claim.meta.changes ?? 0) !== 1) return false;
+  const release = () => db.prepare("UPDATE cloud_accounts SET purge_claimed_at = NULL WHERE account_id = ? AND purge_claimed_at = ?")
+    .bind(accountId, now).run();
+  try {
+    return await purgeClaimed(db, bucket, accountId, now, membershipMany, release);
+  } catch (error) {
+    // Nothing in D1 was removed yet (the row batch is last), so let the next run retry at once.
+    try { await release(); } catch { /* the claim goes stale after 30 minutes */ }
+    throw error;
+  }
+}
+
+async function purgeClaimed(
+  db: D1Database,
+  bucket: R2Bucket,
+  accountId: string,
+  now: number,
+  membershipMany: MembershipBatchLookup,
+  release: () => Promise<D1Result>,
+): Promise<boolean> {
+  const fresh = cloudAccessFrom((await membershipMany(db, [accountId])).get(accountId) ?? null, now);
+  if (fresh.state !== "none") {
+    await release();
+    return false;
+  }
+  // Scope: what was booked at claim time. Nothing newer can be booked while the claim holds.
+  const scope = await db.prepare(
+    `SELECT id AS item_id, NULL AS object_key FROM cloud_items WHERE account_id = ?1 AND created_at <= ?2
+     UNION ALL SELECT item_id, object_key FROM pending_uploads WHERE account_id = ?1 AND created_at <= ?2`,
+  ).bind(accountId, now).all<{ item_id: string; object_key: string | null }>();
+  const keys = scope.results.flatMap((row) => row.object_key
+    ? [row.object_key]
+    : [objectKey(accountId, row.item_id, "original"), objectKey(accountId, row.item_id, "thumb")]);
+  const held = await db.prepare("SELECT 1 AS held FROM cloud_accounts WHERE account_id = ? AND purge_claimed_at = ?")
+    .bind(accountId, now).first();
+  if (!held) return false;
+  await deleteObjects(bucket, keys);
+  const guard = "EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ?1 AND purge_claimed_at = ?2)";
+  const statements = [
+    `DELETE FROM share_items WHERE package_id IN (SELECT id FROM share_packages WHERE account_id = ?1) AND ${guard}`,
+    `DELETE FROM share_items WHERE item_id IN (SELECT id FROM cloud_items WHERE account_id = ?1 AND created_at <= ?2) AND ${guard}`,
+    `DELETE FROM share_locks WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?1) AND ${guard}`,
+    `DELETE FROM share_packages WHERE account_id = ?1 AND ${guard}`,
+    `DELETE FROM cloud_items WHERE account_id = ?1 AND created_at <= ?2 AND ${guard}`,
+    `DELETE FROM pending_uploads WHERE account_id = ?1 AND created_at <= ?2 AND ${guard}`,
+    `UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL,
+            purge_claimed_at = NULL, updated_at = ?2
+      WHERE account_id = ?1 AND purge_claimed_at = ?2`,
+  ].map((sql) => db.prepare(sql).bind(accountId, now));
+  const results = await db.batch(statements);
+  return (results.at(-1)?.meta.changes ?? 0) === 1;
+}

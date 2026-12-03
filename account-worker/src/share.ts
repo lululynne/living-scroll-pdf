@@ -6,6 +6,7 @@
 import { base64url, bearerToken, constantTimeEqual, hashSecret, hmacSha256, redactSecrets } from "./crypto";
 import {
   SHARE_COOKIE_TTL_SECONDS,
+  SHARE_DOWNLOAD_TOKEN_SECONDS,
   SHARE_FAIL_LIMIT,
   SHARE_FAIL_WINDOW_SECONDS,
   SHARE_LOCK_SECONDS,
@@ -117,21 +118,37 @@ async function checkShareKey(host: ShareHost, request: Request, share: SharePack
   const normalized = normalizeShareKey(presented).slice(0, 128);
   const computed = await hashSecret(`share:${normalized}`, host.pepper);
   if (constantTimeEqual(encoder.encode(computed), encoder.encode(share.secret_hash))) {
-    await db.prepare("DELETE FROM share_key_failures WHERE slug = ? AND ip_hash = ?").bind(share.slug, ipHash).run();
+    // A lock taken by a parallel wrong key since the check above still wins.
+    const reset = await db.prepare("DELETE FROM share_locks WHERE slug = ? AND ip_hash = ? AND locked_until <= ?")
+      .bind(share.slug, ipHash, now).run();
+    if ((reset.meta.changes ?? 0) === 0) {
+      const late = await db.prepare("SELECT locked_until FROM share_locks WHERE slug = ? AND ip_hash = ? AND locked_until > ?")
+        .bind(share.slug, ipHash, now).first<{ locked_until: number }>();
+      if (late) return { ok: false, locked: true, retryAfter: late.locked_until - now };
+    }
     return { ok: true };
   }
-  await db.prepare("INSERT INTO share_key_failures (slug, ip_hash, failed_at) VALUES (?, ?, ?)")
-    .bind(share.slug, ipHash, now).run();
-  const recent = await db.prepare(
-    "SELECT COUNT(*) AS count FROM share_key_failures WHERE slug = ? AND ip_hash = ? AND failed_at > ?",
-  ).bind(share.slug, ipHash, now - SHARE_FAIL_WINDOW_SECONDS).first<{ count: number }>();
-  if (Number(recent?.count ?? 0) >= SHARE_FAIL_LIMIT) {
-    await db.prepare(
-      `INSERT INTO share_locks (slug, ip_hash, locked_until) VALUES (?, ?, ?)
-       ON CONFLICT(slug, ip_hash) DO UPDATE SET locked_until = excluded.locked_until`,
-    ).bind(share.slug, ipHash, now + SHARE_LOCK_SECONDS).run();
+  // Count and lock in one statement: parallel wrong keys each get their own count,
+  // and the one that reaches the limit sets the lock in the same write.
+  // On the right side of SET every column is the old value.
+  const state = await db.prepare(
+    `INSERT INTO share_locks (slug, ip_hash, locked_until, fail_count, window_started_at)
+     VALUES (?1, ?2, CASE WHEN 1 >= ?5 THEN ?3 + ?6 ELSE 0 END, 1, ?3)
+     ON CONFLICT(slug, ip_hash) DO UPDATE SET
+       fail_count = CASE WHEN share_locks.window_started_at <= ?4 THEN 1 ELSE share_locks.fail_count + 1 END,
+       window_started_at = CASE WHEN share_locks.window_started_at <= ?4 THEN ?3 ELSE share_locks.window_started_at END,
+       locked_until = CASE
+         WHEN share_locks.locked_until > ?3 THEN share_locks.locked_until
+         WHEN (CASE WHEN share_locks.window_started_at <= ?4 THEN 1 ELSE share_locks.fail_count + 1 END) >= ?5 THEN ?3 + ?6
+         ELSE share_locks.locked_until
+       END
+     RETURNING fail_count, locked_until`,
+  ).bind(share.slug, ipHash, now, now - SHARE_FAIL_WINDOW_SECONDS, SHARE_FAIL_LIMIT, SHARE_LOCK_SECONDS)
+    .first<{ fail_count: number; locked_until: number }>();
+  const lockedUntil = Number(state?.locked_until ?? 0);
+  if (lockedUntil > now) {
     logShare("share_locked", share.slug, [presented]);
-    return { ok: false, locked: true, retryAfter: SHARE_LOCK_SECONDS };
+    return { ok: false, locked: true, retryAfter: lockedUntil - now };
   }
   logShare("share_key_rejected", share.slug, [presented]);
   return { ok: false, locked: false, retryAfter: 0 };
@@ -144,10 +161,37 @@ function keyFailure(check: Extract<KeyCheck, { ok: false }>): Response {
   return publicJson({ error: "invalid_key" }, 401);
 }
 
-function presentedKey(request: Request, url: URL): string | null {
+type PresentedKey = { key: string; source: "query" | "bearer" };
+
+function presentedKey(request: Request, url: URL): PresentedKey | null {
   const query = url.searchParams.get("key");
-  if (query !== null && query.trim() !== "") return query;
-  return bearerToken(request);
+  if (query !== null && query.trim() !== "") return { key: query, source: "query" };
+  const bearer = bearerToken(request);
+  return bearer ? { key: bearer, source: "bearer" } : null;
+}
+
+/** "zip" for the whole package, otherwise an item id. */
+type DownloadTarget = string;
+
+async function downloadSignature(host: ShareHost, share: SharePackageRow, target: DownloadTarget, expires: number): Promise<string> {
+  return base64url(await hmacSha256(
+    host.pepper,
+    encoder.encode(`share-download:v1:${share.slug}:${target}:${expires}:${share.id}:${share.secret_hash}`),
+  ));
+}
+
+/** Short-lived token for one item (or the zip) of one share, so the long key stays out of download URLs. */
+async function downloadToken(host: ShareHost, share: SharePackageRow, target: DownloadTarget, expires: number): Promise<string> {
+  return `${expires}.${await downloadSignature(host, share, target, expires)}`;
+}
+
+async function validDownloadToken(host: ShareHost, share: SharePackageRow, target: DownloadTarget, token: string | null): Promise<boolean> {
+  const match = token ? /^(\d{1,12})\.([A-Za-z0-9_-]{43})$/.exec(token) : null;
+  if (!match) return false;
+  const expires = Number(match[1]);
+  if (expires <= host.now || expires > host.now + SHARE_DOWNLOAD_TOKEN_SECONDS) return false;
+  const expected = await downloadSignature(host, share, target, expires);
+  return constantTimeEqual(encoder.encode(expected), encoder.encode(match[2]));
 }
 
 async function cookieSignature(host: ShareHost, share: SharePackageRow, expires: number): Promise<string> {
@@ -181,16 +225,29 @@ async function recordAccess(host: ShareHost, share: SharePackageRow, counted: bo
   ).bind(host.now, counted ? 1 : 0, share.id).run();
 }
 
-export function manifestPayload(host: ShareHost, share: SharePackageRow, items: CloudItemRow[], key: string): Record<string, unknown> {
+/**
+ * "bearer": the client already sends the key in a header, so download URLs carry nothing.
+ * "signed": the key came in the URL (or over MCP); download URLs get a 10 minute token instead of the key.
+ */
+export type ManifestMode = "bearer" | "signed";
+
+export async function manifestPayload(
+  host: ShareHost,
+  share: SharePackageRow,
+  items: CloudItemRow[],
+  mode: ManifestMode,
+): Promise<Record<string, unknown>> {
   const apiOrigin = publicApiOrigin(host.env);
   const { url, mcpUrl } = shareUrls(apiOrigin, share.slug);
-  const encodedKey = encodeURIComponent(key);
-  return {
+  const expires = host.now + SHARE_DOWNLOAD_TOKEN_SECONDS;
+  const signed = async (base: string, target: DownloadTarget) =>
+    mode === "bearer" ? base : `${base}?t=${await downloadToken(host, share, target, expires)}`;
+  const payload: Record<string, unknown> = {
     title: share.title,
     url,
     expires_at: isoOrNull(share.expires_at),
     item_count: items.length,
-    items: items.map((item) => ({
+    items: await Promise.all(items.map(async (item) => ({
       id: item.id,
       title: item.title,
       filename: downloadName(item.title, item.content_type),
@@ -198,16 +255,21 @@ export function manifestPayload(host: ShareHost, share: SharePackageRow, items: 
       content_type: item.content_type,
       width: item.width,
       height: item.height,
-      download_url: `${url}/items/${encodeURIComponent(item.id)}?key=${encodedKey}`,
-    })),
-    zip_url: `${url}/download.zip?key=${encodedKey}`,
-    how_to: `GET each download_url to fetch the original file. The key also works as Authorization: Bearer. MCP: ${mcpUrl}`,
+      download_url: await signed(`${url}/items/${encodeURIComponent(item.id)}`, item.id),
+    }))),
+    zip_url: await signed(`${url}/download.zip`, "zip"),
+    how_to: mode === "bearer"
+      ? `GET each download_url with the same Authorization: Bearer header. The key is never put in these URLs. MCP: ${mcpUrl}`
+      : `Each download_url carries a download token valid for 10 minutes; fetch them before ${isoOrNull(expires)} or fetch the manifest again. Clients that can send headers should use Authorization: Bearer <key> instead of ?key=. MCP: ${mcpUrl}`,
   };
+  if (mode === "signed") payload.download_urls_expire_at = isoOrNull(expires);
+  return payload;
 }
 
 export async function handleShareDoor(request: Request, url: URL, host: ShareHost): Promise<Response> {
   const match = /^\/s\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
-  const key = presentedKey(request, url);
+  const presented = presentedKey(request, url);
+  const key = presented?.key ?? null;
   try {
     if (!match) return shareNotFound(request);
     const slug = match[1];
@@ -215,10 +277,10 @@ export async function handleShareDoor(request: Request, url: URL, host: ShareHos
     const method = request.method;
     const share = await loadLiveShare(host, slug);
     if (!share) return shareNotFound(request);
-    if (rest === "" && method === "GET") return await door(request, host, share, key);
+    if (rest === "" && method === "GET") return await door(request, host, share, presented);
     if (rest === "unlock" && method === "POST") return await unlock(request, host, share);
-    if (rest === "manifest.json" && method === "GET") return await manifest(request, host, share, key);
-    if (rest === "download.zip" && method === "GET") return await shareZip(request, host, share, key);
+    if (rest === "manifest.json" && method === "GET") return await manifest(request, host, share, presented);
+    if (rest === "download.zip" && method === "GET") return await shareZip(request, url, host, share, key);
     const item = /^items\/([^/]+)$/.exec(rest);
     if (item && method === "GET") return await shareItem(request, url, host, share, key, decodeURIComponent(item[1]));
     return shareNotFound(request);
@@ -228,25 +290,26 @@ export async function handleShareDoor(request: Request, url: URL, host: ShareHos
   }
 }
 
-async function manifest(request: Request, host: ShareHost, share: SharePackageRow, key: string | null): Promise<Response> {
-  if (!key) return publicJson({ error: "share_key_required", hint: "Add ?key=<key> or send Authorization: Bearer <key>." }, 401);
-  const check = await checkShareKey(host, request, share, key);
+const KEY_HINT = "Send Authorization: Bearer <key>. Clients that can only open URLs may add ?key=<key>.";
+
+async function manifest(request: Request, host: ShareHost, share: SharePackageRow, presented: PresentedKey | null): Promise<Response> {
+  if (!presented) return publicJson({ error: "share_key_required", hint: KEY_HINT }, 401);
+  const check = await checkShareKey(host, request, share, presented.key);
   if (!check.ok) return keyFailure(check);
   await recordAccess(host, share, true);
-  return publicJson(manifestPayload(host, share, await liveShareItems(host.env.DB, share.id), normalizeShareKey(key)), 200);
+  const mode: ManifestMode = presented.source === "bearer" ? "bearer" : "signed";
+  return publicJson(await manifestPayload(host, share, await liveShareItems(host.env.DB, share.id), mode), 200);
 }
 
-async function door(request: Request, host: ShareHost, share: SharePackageRow, key: string | null): Promise<Response> {
+async function door(request: Request, host: ShareHost, share: SharePackageRow, presented: PresentedKey | null): Promise<Response> {
   // Same link: a key means data (AI), no key from a browser means the page (people).
-  if (key) return await manifest(request, host, share, key);
-  if (!wantsHtml(request)) {
-    return publicJson({ error: "share_key_required", hint: "Add ?key=<key> or send Authorization: Bearer <key>." }, 401);
-  }
+  if (presented) return await manifest(request, host, share, presented);
+  if (!wantsHtml(request)) return publicJson({ error: "share_key_required", hint: KEY_HINT }, 401);
   if (await hasValidCookie(host, request, share)) {
     await recordAccess(host, share, false);
     return publicHtml(unlockedPage(share, await liveShareItems(host.env.DB, share.id)), 200);
   }
-  return publicHtml(lockedPage(share, null), 200);
+  return publicHtml(lockedPage(share.slug, null), 200);
 }
 
 async function readSmallText(request: Request, limit: number): Promise<string | null> {
@@ -275,14 +338,14 @@ async function readSmallText(request: Request, limit: number): Promise<string | 
 async function unlock(request: Request, host: ShareHost, share: SharePackageRow): Promise<Response> {
   const text = await readSmallText(request, 4096);
   const key = text === null ? "" : new URLSearchParams(text).get("key") ?? "";
-  if (!key.trim()) return publicHtml(lockedPage(share, "请输入提取码。"), 400);
+  if (!key.trim()) return publicHtml(lockedPage(share.slug, "请输入提取码。"), 400);
   const check = await checkShareKey(host, request, share, key);
   if (!check.ok) {
     if (check.locked) {
-      return publicHtml(lockedPage(share, `尝试次数太多，请 ${Math.ceil(check.retryAfter / 60)} 分钟后再试。`), 429,
+      return publicHtml(lockedPage(share.slug, `尝试次数太多，请 ${Math.ceil(check.retryAfter / 60)} 分钟后再试。`), 429,
         { "retry-after": String(check.retryAfter) });
     }
-    return publicHtml(lockedPage(share, "提取码不对，请再核对一下。"), 401);
+    return publicHtml(lockedPage(share.slug, "提取码不对，请再核对一下。"), 401);
   }
   await recordAccess(host, share, true);
   return new Response(null, {
@@ -291,19 +354,22 @@ async function unlock(request: Request, host: ShareHost, share: SharePackageRow)
   });
 }
 
-/** Key (query or Bearer) or the unlock cookie. */
+/** Key (query or Bearer), a download token from a manifest, or the unlock cookie. */
 async function authorizeRead(
   request: Request,
+  url: URL,
   host: ShareHost,
   share: SharePackageRow,
   key: string | null,
+  target: DownloadTarget,
 ): Promise<Response | null> {
   if (key) {
     const check = await checkShareKey(host, request, share, key);
     return check.ok ? null : keyFailure(check);
   }
+  if (await validDownloadToken(host, share, target, url.searchParams.get("t"))) return null;
   if (await hasValidCookie(host, request, share)) return null;
-  return publicJson({ error: "share_key_required", hint: "Add ?key=<key> or send Authorization: Bearer <key>." }, 401);
+  return publicJson({ error: "share_key_required", hint: KEY_HINT }, 401);
 }
 
 async function shareItem(
@@ -314,7 +380,7 @@ async function shareItem(
   key: string | null,
   itemId: string,
 ): Promise<Response> {
-  const denied = await authorizeRead(request, host, share, key);
+  const denied = await authorizeRead(request, url, host, share, key, itemId);
   if (denied) return denied;
   const item = (await liveShareItems(host.env.DB, share.id)).find((row) => row.id === itemId);
   const bucket = host.env.SCROLL_CLOUD;
@@ -326,15 +392,17 @@ async function shareItem(
   return fileResponse(object, item, inline ? "inline" : "attachment", PUBLIC_HEADERS);
 }
 
-async function shareZip(request: Request, host: ShareHost, share: SharePackageRow, key: string | null): Promise<Response> {
-  const denied = await authorizeRead(request, host, share, key);
+async function shareZip(request: Request, url: URL, host: ShareHost, share: SharePackageRow, key: string | null): Promise<Response> {
+  const denied = await authorizeRead(request, url, host, share, key, "zip");
   if (denied) return denied;
   const bucket = host.env.SCROLL_CLOUD;
   if (!bucket) return shareNotFound(request);
   await recordAccess(host, share, false);
   const name = `${share.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 80) || "share"}.zip`;
-  return zipResponse(bucket, await liveShareItems(host.env.DB, share.id), name, PUBLIC_HEADERS)
-    ?? publicJson({ error: "share_zip_too_large" }, 413);
+  const outcome = await zipResponse(bucket, await liveShareItems(host.env.DB, share.id), name, PUBLIC_HEADERS, host.now);
+  if (outcome === "too_large") return publicJson({ error: "share_zip_too_large" }, 413);
+  if (outcome === "all_missing") return publicJson({ error: "share_files_missing" }, 502);
+  return outcome;
 }
 
 // ---------- HTML ----------
@@ -378,17 +446,19 @@ li img{display:block;width:100%;max-height:360px;object-fit:cover;object-positio
 </style></head><body><main>${body}</main></body></html>`;
 }
 
-function lockedPage(share: SharePackageRow, error: string | null): string {
-  const expires = share.expires_at === null ? "" : `<p class="muted">有效期至 ${escapeHtml(new Date(share.expires_at * 1000).toISOString().slice(0, 10))}</p>`;
-  return page(share.title, `<h1>${escapeHtml(share.title)}</h1>${expires}
+/** Before the key: nothing about the share itself, only a generic line and the brand. */
+const LOCKED_TITLE = "有人给你分享了长截图";
+
+function lockedPage(slug: string, error: string | null): string {
+  return page(LOCKED_TITLE, `<p class="muted">卷轴PDF</p><h1>${LOCKED_TITLE}</h1>
 <div class="card">
-<form method="post" action="/s/${share.slug}/unlock">
+<form method="post" action="/s/${slug}/unlock">
 <input name="key" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入提取码" aria-label="提取码" required>
 <button type="submit">打开</button>
 </form>
 ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
 </div>
-<p class="muted">AI 或脚本：在链接后加 ?key=提取码（或请求头 Authorization: Bearer 提取码）即可拿到 JSON 清单。</p>`);
+<p class="muted">AI 或脚本：请求时带请求头 Authorization: Bearer 提取码，即可拿到 JSON 清单；只能打开网址时，再在链接后加 ?key=提取码。</p>`);
 }
 
 function unlockedPage(share: SharePackageRow, items: CloudItemRow[]): string {
@@ -518,7 +588,8 @@ export async function handleMcp(request: Request, host: ShareHost): Promise<Resp
             : "The key is wrong.");
         }
         const items = await liveShareItems(host.env.DB, share.id);
-        const manifestBody = manifestPayload(host, share, items, normalizeShareKey(secret));
+        // The key arrived in the request body; download URLs get short tokens, never the key.
+        const manifestBody = await manifestPayload(host, share, items, "signed");
         if (name === "get_share_manifest") {
           await recordAccess(host, share, true);
           return rpcResult(rpc.id, { content: [{ type: "text", text: JSON.stringify(manifestBody, null, 2) }], structuredContent: manifestBody });

@@ -34,7 +34,14 @@ import {
   type AppleVerifyOptions,
 } from "./apple";
 import { LogCloudNotifier, handleCloud, runCloudMaintenance, type CloudNotifier, type MaintenanceResult } from "./cloud";
-import { cloudRowDeletes, purgeAccountObjects, type MembershipSnapshot } from "./cloud-common";
+import {
+  accountPrefixEmpty,
+  chunks,
+  cloudRowDeletes,
+  purgeAccountObjects,
+  releasePurgeClaim,
+  type MembershipSnapshot,
+} from "./cloud-common";
 import { PUBLIC_HEADERS, handleMcp, handleShareDoor } from "./share";
 
 const FREE_DAILY_LIMIT = 5;
@@ -132,7 +139,7 @@ export async function runScheduled(env: Env, now: number, services: WorkerServic
   return runCloudMaintenance(
     env,
     now,
-    (accountId) => cloudMembership(env.DB, accountId, now),
+    (db, accountIds) => cloudMembershipMany(db, accountIds, now),
     services.cloudNotifier ?? new LogCloudNotifier(),
   );
 }
@@ -445,7 +452,16 @@ async function me(request: Request, env: Env, now: number, origin: string): Prom
   if (session instanceof Response) return session;
   const account = await accountById(env.DB, session.account.id);
   if (!account) return json({ error: "unauthorized" }, 401, origin);
+  await releasePurgeClaimIfActive(env.DB, account.id, now);
   return json(await mePayload(env.DB, account, now, iosViewEnvironment(request)), 200, origin);
+}
+
+/** /me saw the account active again: a pending cron purge claim must not go ahead. */
+async function releasePurgeClaimIfActive(db: D1Database, accountId: string, now: number): Promise<void> {
+  const claim = await db.prepare("SELECT purge_claimed_at FROM cloud_accounts WHERE account_id = ? AND purge_claimed_at IS NOT NULL")
+    .bind(accountId).first<{ purge_claimed_at: number }>();
+  if (!claim) return;
+  if ((await cloudMembership(db, accountId, now))?.active) await releasePurgeClaim(db, accountId);
 }
 
 async function accountById(db: D1Database, accountId: string): Promise<AccountRow | null> {
@@ -466,15 +482,29 @@ function membershipIsActive(account: AccountRow, now: number): boolean {
  * starts the 30 day read-only grace once nothing is active.
  */
 async function cloudMembership(db: D1Database, accountId: string, now: number): Promise<MembershipSnapshot | null> {
-  const account = await accountById(db, accountId);
-  if (!account) return null;
-  const ios = await db.prepare(
-    "SELECT plan, member_until FROM entitlements WHERE account_id = ? AND platform = 'ios'",
-  ).bind(accountId).all<{ plan: string; member_until: string | null }>();
-  const active = membershipIsActive(account, now) || ios.results.some((row) => iosIsActive(row, now));
-  const ends = [untilSeconds(account.member_until), ...ios.results.map((row) => untilSeconds(row.member_until))]
-    .filter((value): value is number => value !== null);
-  return { email: account.email, active, endsAt: ends.length > 0 ? Math.max(...ends) : null };
+  return (await cloudMembershipMany(db, [accountId], now)).get(accountId) ?? null;
+}
+
+/** cloudMembership for many accounts: two queries per 50 accounts. */
+async function cloudMembershipMany(db: D1Database, accountIds: string[], now: number): Promise<Map<string, MembershipSnapshot | null>> {
+  const result = new Map<string, MembershipSnapshot | null>();
+  for (const part of chunks([...new Set(accountIds)], 50)) {
+    const placeholders = part.map(() => "?").join(", ");
+    const accounts = await db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE id IN (${placeholders})`)
+      .bind(...part).all<AccountRow>();
+    const ios = await db.prepare(
+      `SELECT account_id, plan, member_until FROM entitlements WHERE platform = 'ios' AND account_id IN (${placeholders})`,
+    ).bind(...part).all<{ account_id: string; plan: string; member_until: string | null }>();
+    for (const id of part) result.set(id, null);
+    for (const account of accounts.results) {
+      const rows = ios.results.filter((row) => row.account_id === account.id);
+      const active = membershipIsActive(account, now) || rows.some((row) => iosIsActive(row, now));
+      const ends = [untilSeconds(account.member_until), ...rows.map((row) => untilSeconds(row.member_until))]
+        .filter((value): value is number => value !== null);
+      result.set(account.id, { email: account.email, active, endsAt: ends.length > 0 ? Math.max(...ends) : null });
+    }
+  }
+  return result;
 }
 
 async function mePayload(
@@ -792,6 +822,7 @@ async function applyPaddleMembership(
         OR entitlements.event_at < excluded.event_at
         OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
   ).bind(account.id, member ? "member" : "free", effectiveEndsAt, paddleWillRenew(status), occurred, eventID, now).run();
+  if (member) await releasePurgeClaim(env.DB, account.id);
   return true;
 }
 
@@ -847,26 +878,53 @@ async function logWebhook(db: D1Database, eventIdValue: string, kind: string, de
 async function deleteAccount(request: Request, env: Env, now: number, origin: string, services: WorkerServices): Promise<Response> {
   const session = await requireSession(request, env, now, origin);
   if (session instanceof Response) return session;
-  // Cloud objects go first: before Paddle is called and before any row is
-  // removed, so a failed R2 call leaves nothing unreachable and a retry is safe.
-  if (env.SCROLL_CLOUD) {
-    try { await purgeAccountObjects(env.SCROLL_CLOUD, session.account.id); } catch (error) {
-      console.error(JSON.stringify({ kind: "account_delete_cloud_failed", error: String(error) }));
-      return json({ error: "cloud_delete_failed" }, 502, origin);
-    }
+  const accountId = session.account.id;
+  // Order: cancel billing, mark the account as deleting (cloud writes stop),
+  // empty R2 and check the prefix, then remove every row. A retry after any
+  // failure resumes from the mark, without calling Paddle again.
+  const cloud = await env.DB.prepare(
+    `SELECT (SELECT deleting_at FROM cloud_accounts WHERE account_id = ?1) AS deleting_at,
+            (SELECT COUNT(*) FROM cloud_items WHERE account_id = ?1)
+              + (SELECT COUNT(*) FROM pending_uploads WHERE account_id = ?1) AS cloud_rows`,
+  ).bind(accountId).first<{ deleting_at: number | null; cloud_rows: number }>();
+  if (!env.SCROLL_CLOUD && Number(cloud?.cloud_rows ?? 0) > 0) {
+    // Rows without a reachable bucket: removing them would strand the objects.
+    return json({ error: "cloud_unavailable" }, 503, origin);
   }
   const subscriptions = await env.DB.prepare(
     `SELECT id, status, current_period_ends_at FROM subscriptions
       WHERE account_id = ? AND source = 'paddle'`,
-  ).bind(session.account.id).all<{ id: string; status: string; current_period_ends_at: string | null }>();
-  const client = services.paddleClient ?? new FetchPaddleClient(env.PADDLE_API_KEY || "", env.PADDLE_API_BASE || "https://api.paddle.com");
-  for (const subscription of subscriptions.results) {
-    const end = subscription.current_period_ends_at ? Date.parse(subscription.current_period_ends_at) / 1000 : 0;
-    if (subscription.status !== "canceled" && end > now) {
-      try { await client.cancelSubscription(subscription.id); } catch (error) {
-        console.error(JSON.stringify({ kind: "account_delete_cancel_failed", error: String(error) }));
-        return json({ error: "subscription_cancel_failed" }, 502, origin);
+  ).bind(accountId).all<{ id: string; status: string; current_period_ends_at: string | null }>();
+  if (cloud?.deleting_at === null || cloud?.deleting_at === undefined) {
+    const client = services.paddleClient ?? new FetchPaddleClient(env.PADDLE_API_KEY || "", env.PADDLE_API_BASE || "https://api.paddle.com");
+    for (const subscription of subscriptions.results) {
+      const end = subscription.current_period_ends_at ? Date.parse(subscription.current_period_ends_at) / 1000 : 0;
+      if (subscription.status !== "canceled" && end > now) {
+        try { await client.cancelSubscription(subscription.id); } catch (error) {
+          console.error(JSON.stringify({ kind: "account_delete_cancel_failed", error: String(error) }));
+          return json({ error: "subscription_cancel_failed" }, 502, origin);
+        }
       }
+    }
+    try {
+      await env.DB.prepare(
+        `INSERT INTO cloud_accounts (account_id, quota_bytes, updated_at, deleting_at) VALUES (?, NULL, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           deleting_at = COALESCE(cloud_accounts.deleting_at, excluded.deleting_at),
+           updated_at = excluded.updated_at`,
+      ).bind(accountId, now, now).run();
+    } catch (error) {
+      console.error(JSON.stringify({ kind: "account_delete_mark_failed", error: String(error) }));
+      return json({ error: "account_delete_failed" }, 502, origin);
+    }
+  }
+  if (env.SCROLL_CLOUD) {
+    try {
+      await purgeAccountObjects(env.SCROLL_CLOUD, accountId);
+      if (!(await accountPrefixEmpty(env.SCROLL_CLOUD, accountId))) throw new Error("objects left under the account prefix");
+    } catch (error) {
+      console.error(JSON.stringify({ kind: "account_delete_cloud_failed", error: String(error) }));
+      return json({ error: "cloud_delete_failed" }, 502, origin);
     }
   }
   const tombstones = subscriptions.results.map((subscription) => env.DB.prepare(
@@ -882,10 +940,10 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
     `INSERT OR REPLACE INTO deleted_apple_transactions (original_transaction_id, account_id, email, deleted_at)
      VALUES (?, ?, ?, ?)`,
   ).bind(row.original_transaction_id, session.account.id, session.account.email, now)] : []);
-  await env.DB.batch([
+  const rowDeletes = [
     ...tombstones,
     ...appleTombstones,
-    ...cloudRowDeletes(env.DB, session.account.id, true),
+    ...cloudRowDeletes(env.DB, session.account.id),
     env.DB.prepare("DELETE FROM entitlements WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM reconcile_events WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM usage_events WHERE account_id = ?").bind(session.account.id),
@@ -895,7 +953,11 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
     env.DB.prepare("DELETE FROM subscriptions WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM sessions WHERE account_id = ?").bind(session.account.id),
     env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(session.account.id),
-  ]);
+  ];
+  try { await env.DB.batch(rowDeletes); } catch (error) {
+    console.error(JSON.stringify({ kind: "account_delete_rows_failed", error: String(error) }));
+    return json({ error: "account_delete_failed" }, 502, origin);
+  }
   return json({ ok: true, apple_subscription_active: appleSubscriptionActive }, 200, origin);
 }
 
@@ -1144,6 +1206,8 @@ async function saveIosEntitlement(
     if (isIosOriginalConflict(error) || isIosEnvironmentKeyConflict(error)) throw new IosOriginalOwnedError();
     throw error;
   }
+  // Apple transaction or notification renewing the membership stops a pending cloud purge.
+  if (plan === "member") await releasePurgeClaim(db, accountId);
 }
 
 async function touchIosRenewal(

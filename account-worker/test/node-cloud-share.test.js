@@ -55,10 +55,11 @@ class Prepared {
 }
 
 class LocalD1 {
-  constructor() { this.db = new DatabaseSync(":memory:"); }
+  constructor() { this.db = new DatabaseSync(":memory:"); this.failBatch = null; }
   prepare(sql) { return new Prepared(this.db, sql); }
   exec(sql) { this.db.exec(sql); return { count: 0, duration: 0 }; }
   batch(statements) {
+    if (this.failBatch && this.failBatch(statements)) throw new Error("D1 batch failed");
     this.db.exec("BEGIN");
     try {
       const results = statements.map((statement) => statement.run());
@@ -72,10 +73,11 @@ class LocalD1 {
 }
 
 class FakeR2 {
-  constructor() { this.objects = new Map(); this.failGet = null; this.failList = null; }
+  constructor() { this.objects = new Map(); this.failGet = null; this.failList = null; this.onPut = null; this.keepOnDelete = null; this.failDeleteFor = null; }
   async put(key, value, options = {}) {
     const bytes = new Uint8Array(await new Response(value).arrayBuffer());
     this.objects.set(key, { bytes, httpMetadata: options.httpMetadata ?? {} });
+    if (this.onPut) await this.onPut(key);
     return { key, size: bytes.length };
   }
   async get(key) {
@@ -90,7 +92,14 @@ class FakeR2 {
       async arrayBuffer() { return object.bytes.slice().buffer; },
     };
   }
-  async delete(keys) { for (const key of [].concat(keys)) this.objects.delete(key); }
+  async delete(keys) {
+    for (const key of [].concat(keys)) {
+      if (this.failDeleteFor && key.startsWith(this.failDeleteFor)) throw new Error("r2 delete failed");
+      // Simulates a delete that reports success but leaves the object behind.
+      if (this.keepOnDelete && this.keepOnDelete(key)) continue;
+      this.objects.delete(key);
+    }
+  }
   async list({ prefix = "", cursor, limit = 1000 } = {}) {
     if (this.failList) throw this.failList;
     const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix)).sort();
@@ -132,7 +141,7 @@ const migrations = readdirSync(new URL("../migrations", import.meta.url))
 env.DB.exec(migrations.join("\n"));
 
 const TABLES = [
-  "share_locks", "share_key_failures", "share_items", "share_packages", "cloud_items", "cloud_accounts",
+  "share_locks", "pending_uploads", "cloud_maintenance_state", "share_items", "share_packages", "cloud_items", "cloud_accounts",
   "apple_notifications", "deleted_apple_transactions", "entitlements", "deleted_paddle_subscriptions",
   "reconcile_events", "usage_events", "usage_daily", "checkout_tickets", "subscriptions", "webhook_logs",
   "webhook_events", "sessions", "auth_codes", "rate_limits", "accounts",
@@ -143,6 +152,10 @@ beforeEach(() => {
   r2.objects.clear();
   r2.failGet = null;
   r2.failList = null;
+  r2.onPut = null;
+  r2.keepOnDelete = null;
+  r2.failDeleteFor = null;
+  env.DB.failBatch = null;
   emailSender.messages.splice(0);
   now = START;
 });
@@ -473,7 +486,7 @@ describe("cloud space", () => {
       expect(env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first().n).toBe(0);
     }
     expect(env.DB.prepare("SELECT COUNT(*) AS n FROM share_items").first().n).toBe(0);
-    expect(env.DB.prepare("SELECT COUNT(*) AS n FROM share_key_failures").first().n).toBe(0);
+    expect(env.DB.prepare("SELECT COUNT(*) AS n FROM share_locks").first().n).toBe(0);
     expect((await call(`/s/${link.share.slug}/manifest.json?key=${link.key}`)).status).toBe(404);
   });
 });
@@ -670,7 +683,12 @@ describe("share packages", () => {
     expect(locked.headers.get("content-security-policy")).toContain("default-src 'none'");
     const lockedHtml = await locked.text();
     expect(lockedHtml).toContain(`action="/s/${slug}/unlock"`);
-    expect(lockedHtml).toContain("给朋友 &lt;看&gt;");
+    // Before the key: a generic title and the brand only. No share title, expiry, or item count.
+    expect(lockedHtml).toContain("<title>有人给你分享了长截图 · 卷轴PDF</title>");
+    expect(lockedHtml).toContain("<h1>有人给你分享了长截图</h1>");
+    expect(lockedHtml).not.toContain("给朋友");
+    expect(lockedHtml).not.toContain("有效期");
+    expect(lockedHtml).not.toContain("个文件");
     expect(lockedHtml).not.toContain(a.id);
     expect(lockedHtml).toContain("#faf6f1");
     expect(lockedHtml).not.toMatch(/<script|https?:\/\/(?!api\.)/);
@@ -681,7 +699,9 @@ describe("share packages", () => {
     });
     const wrong = await form("nope-nope-nope-nope-nope");
     expect(wrong.status).toBe(401);
-    expect(await wrong.text()).toContain("提取码不对");
+    const wrongHtml = await wrong.text();
+    expect(wrongHtml).toContain("提取码不对");
+    expect(wrongHtml).not.toContain("给朋友");
     expect(wrong.headers.get("set-cookie")).toBeNull();
 
     // People may type the grouped form, in upper case.
@@ -699,6 +719,8 @@ describe("share packages", () => {
 
     const pageResponse = await call(`/s/${slug}`, { headers: { accept: "text/html", cookie } });
     const html = await pageResponse.text();
+    expect(html).toContain("给朋友 &lt;看&gt;");
+    expect(html).toContain("2 个文件");
     expect(html).toContain("&lt;b&gt;截图&lt;/b&gt;");
     expect(html).toContain(`/s/${slug}/items/${a.id}?inline=1`);
     expect(html).toContain("下载原图");
@@ -750,11 +772,31 @@ describe("share packages", () => {
     expect(manifest).toMatchObject({ title: "AI 读一下", item_count: 2, expires_at: link.share.expires_at });
     expect(manifest.items.map((item) => item.id)).toEqual([b.id, a.id]);
     expect(manifest.items[1]).toMatchObject({ title: "screen", filename: "screen.png", bytes: 120, content_type: "image/png", width: 9, height: 7 });
-    expect(manifest.items[1].download_url).toBe(`${API}/s/${slug}/items/${a.id}?key=${link.key}`);
+    // ?key= manifest: download URLs carry a 10 minute token, never the long key.
+    expect(JSON.stringify(manifest)).not.toContain(link.key);
+    expect(manifest.items[1].download_url).toMatch(new RegExp(`^${API}/s/${slug}/items/${a.id}\\?t=\\d+\\.[A-Za-z0-9_-]{43}$`));
+    expect(manifest.zip_url).toMatch(new RegExp(`^${API}/s/${slug}/download\\.zip\\?t=`));
+    expect(manifest.download_urls_expire_at).toBe(new Date((now + 600) * 1000).toISOString());
 
     const byBearer = await call(`/s/${slug}/manifest.json`, { headers: { authorization: `Bearer ${link.key}` } });
     expect(byBearer.status).toBe(200);
-    expect(await byBearer.json()).toEqual(manifest);
+    const bearerManifest = await byBearer.json();
+    // Bearer manifest: plain URLs, the client keeps sending the header.
+    expect(JSON.stringify(bearerManifest)).not.toContain(link.key);
+    expect(bearerManifest.items[1].download_url).toBe(`${API}/s/${slug}/items/${a.id}`);
+    expect(bearerManifest.zip_url).toBe(`${API}/s/${slug}/download.zip`);
+    expect(bearerManifest.download_urls_expire_at).toBeUndefined();
+    expect((await call(bearerManifest.items[1].download_url)).status).toBe(401);
+    expect((await call(bearerManifest.items[1].download_url, { headers: { authorization: `Bearer ${link.key}` } })).status).toBe(200);
+
+    // A token opens only its own item, and the zip token only the zip.
+    const tokenA = new URL(manifest.items[1].download_url).searchParams.get("t");
+    expect((await call(`/s/${slug}/items/${b.id}?t=${tokenA}`)).status).toBe(401);
+    expect((await call(`/s/${slug}/download.zip?t=${tokenA}`)).status).toBe(401);
+    expect((await call(manifest.zip_url)).status).toBe(200);
+    const otherShare = await share(token, [a.id]);
+    expect((await call(`/s/${otherShare.share.slug}/items/${a.id}?t=${tokenA}`)).status).toBe(401);
+    expect((await call(`/s/${slug}/items/${a.id}?t=${tokenA.replace(/.$/, (c) => (c === "A" ? "B" : "A"))}`)).status).toBe(401);
 
     const file = await call(manifest.items[1].download_url);
     expect(file.status).toBe(200);
@@ -764,6 +806,11 @@ describe("share packages", () => {
     const fileBearer = await call(`/s/${slug}/items/${b.id}`, { headers: { authorization: `Bearer ${link.key}` } });
     expect(fileBearer.headers.get("content-type")).toBe("application/pdf");
     expect(new Uint8Array(await fileBearer.arrayBuffer())).toEqual(pdf());
+
+    // Tokens end after 10 minutes.
+    now += 600;
+    expect((await call(manifest.items[1].download_url)).status).toBe(401);
+    now -= 600;
 
     expect((await call(`/s/${slug}/manifest.json`)).status).toBe(401);
     expect((await call(`/s/${slug}/manifest.json?key=aaaaaaaaaaaaaaaaaaaa`)).status).toBe(401);
@@ -776,8 +823,8 @@ describe("share packages", () => {
     expect(accountPreflight.headers.get("access-control-allow-origin")).toBe("https://scroll.mymomentsmaker.com");
 
     const after = await (await call("/cloud/shares", {}, token)).json();
-    expect(after.shares[0].access_count).toBe(2);
-    expect(after.shares[0].last_access_at).toBe(new Date(now * 1000).toISOString());
+    expect(after.shares.find((row) => row.id === link.share.id).access_count).toBe(2);
+    expect(after.shares.find((row) => row.id === link.share.id).last_access_at).toBe(new Date(now * 1000).toISOString());
   });
 
   it("splits one link by Accept and key: a page for people, JSON for AI", async () => {
@@ -844,7 +891,9 @@ describe("MCP", () => {
 
     const document = await mcpCall("tools/call", { name: "get_share_item", arguments: { url_or_slug: link.url, key: link.key, item_id: b.id } });
     expect(document.result.content.some((part) => part.type === "image")).toBe(false);
-    expect(document.result.structuredContent.download_url).toBe(`${API}/s/${link.share.slug}/items/${b.id}?key=${link.key}`);
+    expect(document.result.structuredContent.download_url).toMatch(new RegExp(`^${API}/s/${link.share.slug}/items/${b.id}\\?t=`));
+    expect(JSON.stringify(document.result)).not.toContain(link.key);
+    expect((await call(document.result.structuredContent.download_url)).status).toBe(200);
 
     const wrong = await mcpCall("tools/call", { name: "get_share_manifest", arguments: { url_or_slug: link.url, key: "aaaaaaaaaaaaaaaaaaaa" } });
     expect(wrong.result.isError).toBe(true);
@@ -863,7 +912,8 @@ describe("MCP", () => {
     const link = await share(token, [item.id]);
     const result = await mcpCall("tools/call", { name: "get_share_item", arguments: { url_or_slug: link.url, key: link.key, item_id: item.id } });
     expect(result.result.content.some((part) => part.type === "image")).toBe(false);
-    expect(result.result.structuredContent.download_url).toContain(`/items/${item.id}?key=`);
+    expect(result.result.structuredContent.download_url).toContain(`/items/${item.id}?t=`);
+    expect(result.result.structuredContent.download_url).not.toContain(link.key);
   });
 });
 
@@ -894,5 +944,441 @@ describe("log redaction", () => {
     }
     expect(lines.some((line) => line.includes("[redacted]"))).toBe(true);
     expect(redactSecrets(`GET /s/x?a=1&key=${link.key}&b=2 Bearer ${link.key}`)).toBe("GET /s/x?a=1&key=[redacted]&b=2 Bearer [redacted]");
+  });
+});
+
+// ---------- Revision 2 ----------
+
+function count(sql, ...values) {
+  return Number(env.DB.prepare(`SELECT COUNT(*) AS n FROM ${sql}`).bind(...values).first().n);
+}
+
+function cloudRow(accountId) {
+  return env.DB.prepare("SELECT * FROM cloud_accounts WHERE account_id = ?").bind(accountId).first();
+}
+
+function activePaddleSubscription(accountId, id = `sub_${accountId.slice(0, 8)}`) {
+  env.DB.prepare(
+    `INSERT INTO subscriptions (id, account_id, source, status, current_period_ends_at, occurred_at, updated_at)
+     VALUES (?, ?, 'paddle', 'active', ?, ?, ?)`,
+  ).bind(id, accountId, new Date((now + 30 * DAY) * 1000).toISOString(), now, now).run();
+  return id;
+}
+
+/** An env whose DB runs `after(sql)` right after any statement whose SQL matches. */
+function hookedEnv(match, after) {
+  const inner = env.DB;
+  const wrap = (statement, sql) => ({
+    inner: statement,
+    bind: (...values) => wrap(statement.bind(...values), sql),
+    async run() { const out = await statement.run(); if (match(sql)) await after(sql); return out; },
+    async first(...args) { const out = await statement.first(...args); if (match(sql)) await after(sql); return out; },
+    async all() { const out = await statement.all(); if (match(sql)) await after(sql); return out; },
+  });
+  return { ...env, DB: { prepare: (sql) => wrap(inner.prepare(sql), sql), batch: (statements) => inner.batch(statements.map((statement) => statement.inner)), exec: (sql) => inner.exec(sql) } };
+}
+
+/** An env whose DB counts statements the way D1 bills them (batch members count one each). */
+function countedEnv() {
+  const inner = env.DB;
+  const counter = { n: 0 };
+  const wrap = (statement) => ({
+    inner: statement,
+    bind: (...values) => wrap(statement.bind(...values)),
+    run() { counter.n += 1; return statement.run(); },
+    first(...args) { counter.n += 1; return statement.first(...args); },
+    all() { counter.n += 1; return statement.all(); },
+  });
+  const batch = (statements) => { counter.n += statements.length; return inner.batch(statements.map((statement) => statement.inner)); };
+  return { counter, env: { ...env, DB: { prepare: (sql) => wrap(inner.prepare(sql)), batch, exec: (sql) => inner.exec(sql) } } };
+}
+
+function rawLapsedAccount(id, until) {
+  env.DB.prepare(
+    "INSERT INTO accounts (id, email, plan, member_until, created_at, updated_at) VALUES (?, ?, 'member', ?, ?, ?)",
+  ).bind(id, `${id}@example.com`, new Date(until * 1000).toISOString(), START, START).run();
+}
+
+function rawItem(accountId, itemId, { deleted = false, object = true } = {}) {
+  env.DB.prepare(
+    `INSERT INTO cloud_items (id, account_id, title, bytes, sha256, crc32, content_type, created_at, deleted_at)
+     VALUES (?, ?, 't', 1, 'x', 0, 'image/png', ?, ?)`,
+  ).bind(itemId, accountId, START, deleted ? START : null).run();
+  if (object) r2.objects.set(`u/${accountId}/${itemId}/original`, { bytes: new Uint8Array([1]), httpMetadata: {} });
+}
+
+async function paddleSignature(payload, timestamp = now) {
+  const encoder = new TextEncoder();
+  const signed = encoder.encode(`${timestamp}:${payload}`);
+  const key = await crypto.subtle.importKey("raw", encoder.encode(env.PADDLE_WEBHOOK_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, signed));
+  return `ts=${timestamp};h1=${[...mac].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+describe("revision 2: account deletion", () => {
+  it("cancels Paddle first; a failed cancel returns 502 and touches no file or row", async () => {
+    const { token, accountId } = await member("cancel-first@example.com");
+    const item = await uploaded(token);
+    activePaddleSubscription(accountId);
+    const failing = { async cancelSubscription() { throw new Error("paddle down"); } };
+    const response = await call("/account", { method: "DELETE" }, token, { paddleClient: failing });
+    expect(response.status).toBe(502);
+    expect((await response.json()).error).toBe("subscription_cancel_failed");
+    expect(r2.objects.has(`u/${accountId}/${item.id}/original`)).toBe(true);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(1);
+    expect(cloudRow(accountId)).toBeNull();
+    // Nothing is frozen either: the member can keep working.
+    expect((await upload(token, png())).status).toBe(201);
+    expect((await call(`/cloud/items/${item.id}/download`, {}, token)).status).toBe(200);
+  });
+
+  it("marks the account deleting, refuses cloud writes, and resumes from the mark without calling Paddle again", async () => {
+    const { token, accountId } = await member("resume@example.com");
+    const item = await uploaded(token);
+    const subscription = activePaddleSubscription(accountId);
+    const cancels = [];
+    const paddleClient = { async cancelSubscription(id) { cancels.push(id); } };
+    r2.failList = new Error("r2 down");
+    const first = await call("/account", { method: "DELETE" }, token, { paddleClient });
+    expect(first.status).toBe(502);
+    expect((await first.json()).error).toBe("cloud_delete_failed");
+    expect(cancels).toEqual([subscription]);
+    expect(cloudRow(accountId).deleting_at).toBe(now);
+    r2.failList = null;
+
+    const blockedUpload = await upload(token, png());
+    expect(blockedUpload.status).toBe(409);
+    expect((await blockedUpload.json()).error).toBe("cloud_account_frozen");
+    const blockedShare = await call("/cloud/shares", { method: "POST", body: JSON.stringify({ item_ids: [item.id] }) }, token);
+    expect(blockedShare.status).toBe(409);
+    expect(count("pending_uploads")).toBe(0);
+
+    now += 60;
+    const retry = await call("/account", { method: "DELETE" }, token, { paddleClient });
+    expect(retry.status).toBe(200);
+    expect(cancels).toEqual([subscription]);
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+    expect(count("cloud_accounts")).toBe(0);
+    expect(count("deleted_paddle_subscriptions WHERE subscription_id = ?", subscription)).toBe(1);
+  });
+
+  it("lists the prefix once more and refuses to remove rows while any object is left", async () => {
+    const { token, accountId } = await member("leftover@example.com");
+    const item = await uploaded(token);
+    const stuck = `u/${accountId}/${item.id}/original`;
+    r2.keepOnDelete = (key) => key === stuck;
+    const failed = await call("/account", { method: "DELETE" }, token);
+    expect(failed.status).toBe(502);
+    expect((await failed.json()).error).toBe("cloud_delete_failed");
+    expect(count("accounts WHERE id = ?", accountId)).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(1);
+    r2.keepOnDelete = null;
+    expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
+    expect(r2.objects.has(stuck)).toBe(false);
+  });
+
+  it("returns 502 when the final D1 batch fails, and a retry finishes", async () => {
+    const { token, accountId } = await member("rows-fail@example.com");
+    await uploaded(token);
+    env.DB.failBatch = (statements) => statements.length > 5;
+    const failed = await call("/account", { method: "DELETE" }, token);
+    expect(failed.status).toBe(502);
+    expect((await failed.json()).error).toBe("account_delete_failed");
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(cloudRow(accountId).deleting_at).not.toBeNull();
+    env.DB.failBatch = null;
+    expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
+    expect(count("accounts WHERE id = ?", accountId)).toBe(0);
+  });
+
+  it("answers 503 cloud_unavailable without the R2 binding when the account has any cloud row, soft-deleted included", async () => {
+    const noBucket = { ...env, SCROLL_CLOUD: undefined };
+    const callNoBucket = (path, init, token) => handleRequest(request(path, init, token), noBucket, () => now, { emailSender, paddleClient: paddle });
+    const { token, accountId } = await member("nobucket@example.com");
+    const item = await uploaded(token);
+    expect((await call(`/cloud/items/${item.id}`, { method: "DELETE" }, token)).status).toBe(200);
+    const refused = await callNoBucket("/account", { method: "DELETE" }, token);
+    expect(refused.status).toBe(503);
+    expect((await refused.json()).error).toBe("cloud_unavailable");
+    expect(count("accounts WHERE id = ?", accountId)).toBe(1);
+    expect(cloudRow(accountId)).toBeNull();
+
+    const plain = await login("nocloud@example.com");
+    expect((await callNoBucket("/account", { method: "DELETE" }, plain.token)).status).toBe(200);
+  });
+});
+
+describe("revision 2: uploads racing deletion and cleanup", () => {
+  it("drops an upload whose bytes land after deletion started, with 409", async () => {
+    const { token, accountId } = await member("race@example.com");
+    r2.onPut = async () => {
+      env.DB.prepare("INSERT INTO cloud_accounts (account_id, updated_at, deleting_at) VALUES (?, ?, ?)").bind(accountId, now, now).run();
+    };
+    const response = await upload(token, png());
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe("cloud_account_frozen");
+    expect(r2.keysFor(accountId)).toHaveLength(0);
+    expect(count("pending_uploads")).toBe(0);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(0);
+  });
+
+  it("refuses an upload while a fresh purge claim holds the account, and allows it once the claim is stale", async () => {
+    const { token, accountId } = await member("claimed@example.com");
+    env.DB.prepare("INSERT INTO cloud_accounts (account_id, updated_at, purge_claimed_at) VALUES (?, ?, ?)").bind(accountId, now, now - 60).run();
+    expect((await upload(token, png())).status).toBe(409);
+    env.DB.prepare("UPDATE cloud_accounts SET purge_claimed_at = ? WHERE account_id = ?").bind(now - 30 * 60, accountId).run();
+    expect((await upload(token, png())).status).toBe(201);
+  });
+
+  it("records a pending upload before writing and clears it with the booking; a failed booking drops the object", async () => {
+    const { token, accountId } = await member("pending@example.com");
+    let pendingDuringPut = 0;
+    r2.onPut = async () => { pendingDuringPut = count("pending_uploads WHERE account_id = ?", accountId); };
+    await uploaded(token);
+    expect(pendingDuringPut).toBe(1);
+    expect(count("pending_uploads")).toBe(0);
+    r2.onPut = null;
+
+    env.DB.failBatch = (statements) => statements.length === 2 && statements[1].sql.includes("pending_uploads");
+    const failed = await upload(token, png());
+    expect(failed.status).toBe(500);
+    expect((await failed.json()).error).toBe("cloud_upload_failed");
+    env.DB.failBatch = null;
+    expect(r2.keysFor(accountId)).toHaveLength(1);
+    expect(count("pending_uploads")).toBe(0);
+  });
+
+  it("reclaims pending uploads older than an hour: unbooked objects go, booked ones stay", async () => {
+    const { token, accountId } = await member("reclaim@example.com", now + 365 * DAY);
+    const booked = await uploaded(token);
+    const orphanKey = `u/${accountId}/orphan/original`;
+    r2.objects.set(orphanKey, { bytes: new Uint8Array([1]), httpMetadata: {} });
+    const freshKey = `u/${accountId}/fresh/original`;
+    r2.objects.set(freshKey, { bytes: new Uint8Array([1]), httpMetadata: {} });
+    const insert = env.DB.prepare("INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)");
+    insert.bind("orphan", accountId, orphanKey, now - 3600).run();
+    insert.bind(booked.id, accountId, `u/${accountId}/${booked.id}/original`, now - 7200).run();
+    insert.bind("fresh", accountId, freshKey, now - 60).run();
+    const result = await runScheduled(env, now);
+    expect(result.reclaimed).toBe(2);
+    expect(r2.objects.has(orphanKey)).toBe(false);
+    expect(r2.objects.has(`u/${accountId}/${booked.id}/original`)).toBe(true);
+    expect(r2.objects.has(freshKey)).toBe(true);
+    expect(env.DB.prepare("SELECT item_id FROM pending_uploads").all().results).toEqual([{ item_id: "fresh" }]);
+  });
+});
+
+describe("revision 2: cron claims", () => {
+  async function lapsedWithItem(email) {
+    const session = await member(email, START + DAY);
+    const item = await uploaded(session.token);
+    const link = await share(session.token, [item.id], { expires_in: "30d" });
+    return { ...session, item, link, graceEnds: START + DAY + 30 * DAY };
+  }
+
+  it("skips an account that renews between the claim and the recheck, and releases the claim", async () => {
+    const lapsed = await lapsedWithItem("renew-race@example.com");
+    now = lapsed.graceEnds + 1;
+    const hooked = hookedEnv((sql) => sql.includes("purge_claimed_at = excluded.purge_claimed_at"), () => {
+      makeDesktopMember(lapsed.accountId, now + 30 * DAY);
+    });
+    const result = await runScheduled(hooked, now);
+    expect(result.purged).toBe(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(1);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(1);
+    expect(cloudRow(lapsed.accountId).purge_claimed_at).toBeNull();
+  });
+
+  it("deletes no row when the claim is released after the scope was read", async () => {
+    const lapsed = await lapsedWithItem("released@example.com");
+    now = lapsed.graceEnds + 1;
+    const hooked = hookedEnv((sql) => sql.includes("UNION ALL SELECT item_id, object_key"), () => {
+      env.DB.prepare("UPDATE cloud_accounts SET purge_claimed_at = NULL WHERE account_id = ?").bind(lapsed.accountId).run();
+    });
+    expect((await runScheduled(hooked, now)).purged).toBe(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(1);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(1);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(1);
+  });
+
+  it("leaves an account alone while another run holds a fresh claim, and takes over one older than 30 minutes", async () => {
+    const lapsed = await lapsedWithItem("held@example.com");
+    now = lapsed.graceEnds + 1;
+    env.DB.prepare("INSERT INTO cloud_accounts (account_id, updated_at, purge_claimed_at) VALUES (?, ?, ?)").bind(lapsed.accountId, now, now - 60).run();
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(1);
+    env.DB.prepare("UPDATE cloud_accounts SET purge_claimed_at = ? WHERE account_id = ?").bind(now - 30 * 60, lapsed.accountId).run();
+    expect((await runScheduled(env, now)).purged).toBe(1);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
+    expect(cloudRow(lapsed.accountId).purge_claimed_at).toBeNull();
+  });
+
+  it("clears a claim when /me sees the account active, and on a Paddle renewal", async () => {
+    const { token, accountId } = await member("claim-me@example.com");
+    const setClaim = () => env.DB.prepare(
+      `INSERT INTO cloud_accounts (account_id, updated_at, purge_claimed_at) VALUES (?, ?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET purge_claimed_at = excluded.purge_claimed_at`,
+    ).bind(accountId, now, now).run();
+    setClaim();
+    expect((await call("/me", {}, token)).status).toBe(200);
+    expect(cloudRow(accountId).purge_claimed_at).toBeNull();
+
+    env.DB.prepare("UPDATE accounts SET plan = 'free', member_until = ? WHERE id = ?").bind(new Date((now - DAY) * 1000).toISOString(), accountId).run();
+    setClaim();
+    expect((await call("/me", {}, token)).status).toBe(200);
+    expect(cloudRow(accountId).purge_claimed_at).toBe(now); // not active: the claim stays
+
+    const subscription = activePaddleSubscription(accountId, "sub_cloud_renew");
+    const payload = JSON.stringify({
+      event_id: "evt_cloud_renew",
+      event_type: "transaction.completed",
+      occurred_at: new Date((now + 1) * 1000).toISOString(),
+      data: {
+        id: "txn_cloud_renew", subscription_id: subscription, customer_id: "ctm_cloud",
+        items: [{ price: { id: "pri_test_monthly" } }],
+        billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+      },
+    });
+    const webhook = await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await paddleSignature(payload) }, body: payload });
+    expect(webhook.status).toBe(200);
+    expect(cloudRow(accountId).purge_claimed_at).toBeNull();
+  });
+
+  it("walks accounts by cursor, at most 100 per run and under 1000 D1 statements, soft-deleted-only accounts included", async () => {
+    const total = 230;
+    const until = START - 40 * DAY;
+    for (let i = 0; i < total; i += 1) {
+      const id = `acct-${String(i).padStart(4, "0")}`;
+      rawLapsedAccount(id, until);
+      if (i === 7) rawItem(id, `item-${i}`, { deleted: true, object: false });
+      else rawItem(id, `item-${i}`);
+    }
+    let runs = 0;
+    let purged = 0;
+    while (count("cloud_items") > 0) {
+      runs += 1;
+      expect(runs).toBeLessThan(20);
+      const counted = countedEnv();
+      const result = await runScheduled(counted.env, now);
+      expect(result.checked).toBeLessThanOrEqual(100);
+      expect(counted.counter.n).toBeLessThan(1000);
+      expect(result.queries).toBe(counted.counter.n);
+      purged += result.purged;
+    }
+    expect(purged).toBe(total);
+    expect(runs).toBeGreaterThanOrEqual(3);
+    expect(r2.objects.size).toBe(0);
+    expect(count("cloud_items")).toBe(0);
+  });
+
+  it("logs and skips one failing account, finishes the others, and retries it on the next run", async () => {
+    const until = START - 40 * DAY;
+    for (const id of ["acct-a", "acct-b", "acct-c"]) { rawLapsedAccount(id, until); rawItem(id, `item-${id}`); }
+    r2.failDeleteFor = "u/acct-b/";
+    const errors = [];
+    vi.spyOn(console, "error").mockImplementation((line) => { errors.push(String(line)); });
+    const first = await runScheduled(env, now);
+    expect(first).toMatchObject({ purged: 2, failed: 1, wrapped: true });
+    expect(errors.some((line) => line.includes("cloud_maintenance_account_failed") && line.includes("acct-b"))).toBe(true);
+    expect(r2.keysFor("acct-b")).toHaveLength(1);
+    expect(cloudRow("acct-b").purge_claimed_at).toBeNull();
+    r2.failDeleteFor = null;
+    const second = await runScheduled(env, now + 60);
+    expect(second.purged).toBe(1);
+    expect(count("cloud_items")).toBe(0);
+  });
+
+  it("sends a reminder before marking it; a failed send leaves it unmarked and the run goes on", async () => {
+    const until = START + DAY;
+    const a = await member("notice-a@example.com", until);
+    await uploaded(a.token);
+    const b = await member("notice-b@example.com", until);
+    await uploaded(b.token);
+    now = until + 30 * DAY - 7 * DAY;
+    const sent = [];
+    const flaky = { async notifyCloudExpiry(notice) { if (notice.accountId === a.accountId) throw new Error("mail down"); sent.push(notice.accountId); } };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await runScheduled(env, now, { cloudNotifier: flaky });
+    expect(result).toMatchObject({ notices: 1, failed: 1 });
+    expect(sent).toEqual([b.accountId]);
+    expect(cloudRow(a.accountId)?.notice_7d_at ?? null).toBeNull();
+    expect(cloudRow(b.accountId).notice_7d_at).toBe(now);
+    const working = { async notifyCloudExpiry(notice) { sent.push(notice.accountId); } };
+    await runScheduled(env, now + 60, { cloudNotifier: working });
+    expect(sent).toEqual([b.accountId, a.accountId]);
+    expect(cloudRow(a.accountId).notice_7d_at).toBe(now + 60);
+  });
+});
+
+describe("revision 2: share keys, pages, and zips", () => {
+  it("counts and locks in one step: after 20 parallel wrong keys the lock is in place", async () => {
+    const { token } = await member();
+    const item = await uploaded(token);
+    const link = await share(token, [item.id]);
+    const ip = "198.51.100.77";
+    const from = (key) => call(`/s/${link.share.slug}/manifest.json`, { headers: { authorization: `Bearer ${key}`, "cf-connecting-ip": ip } });
+    const responses = await Promise.all(Array.from({ length: 20 }, (_, i) => from(`wrongwrongwrong${i}`)));
+    const statuses = responses.map((response) => response.status).sort();
+    expect(statuses.filter((status) => status === 401)).toHaveLength(9);
+    expect(statuses.filter((status) => status === 429)).toHaveLength(11);
+    expect((await from(link.key)).status).toBe(429);
+    const row = env.DB.prepare("SELECT fail_count, locked_until FROM share_locks WHERE slug = ?").bind(link.share.slug).first();
+    expect(row).toEqual({ fail_count: 20, locked_until: now + 900 });
+  });
+
+  it("lists missing originals in 缺失文件.txt with X-Missing-Count, and answers 502 when all are missing", async () => {
+    const { token, accountId } = await member();
+    const kept = png(2, 2, 200);
+    const a = await uploaded(token, kept, "留着");
+    const b = await uploaded(token, pdf(), "丢了的说明");
+    const link = await share(token, [a.id, b.id]);
+    r2.objects.delete(`u/${accountId}/${b.id}/original`);
+
+    for (const path of ["/cloud/export", `/s/${link.share.slug}/download.zip?key=${link.key}`]) {
+      const response = await call(path, {}, path.startsWith("/cloud") ? token : undefined);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-missing-count")).toBe("1");
+      const entries = readZip(new Uint8Array(await response.arrayBuffer()));
+      expect(entries.map((entry) => entry.name).sort()).toEqual(["留着.png", "缺失文件.txt"].sort());
+      const report = new TextDecoder().decode(entries.find((entry) => entry.name === "缺失文件.txt").data);
+      expect(report).toContain(`丢了的说明（id: ${b.id}）`);
+      expect(report).not.toContain(a.id);
+    }
+
+    // Removed after the listing but before the read: still reported.
+    const realGet = r2.get.bind(r2);
+    r2.get = async (key) => (key.includes(a.id) ? null : realGet(key));
+    const late = await call("/cloud/export", {}, token);
+    r2.get = realGet;
+    expect(late.headers.get("x-missing-count")).toBe("1");
+    const lateEntries = readZip(new Uint8Array(await late.arrayBuffer()));
+    expect(lateEntries.map((entry) => entry.name)).toEqual(["缺失文件.txt"]);
+    expect(new TextDecoder().decode(lateEntries[0].data)).toContain(a.id);
+
+    const complete = await call("/cloud/export", {}, token);
+    expect(complete.headers.get("x-missing-count")).toBe("1");
+
+    r2.objects.delete(`u/${accountId}/${a.id}/original`);
+    const allMissing = await call("/cloud/export", {}, token);
+    expect(allMissing.status).toBe(502);
+    expect((await allMissing.json()).error).toBe("cloud_export_files_missing");
+    const shareMissing = await call(`/s/${link.share.slug}/download.zip?key=${link.key}`);
+    expect(shareMissing.status).toBe(502);
+    expect((await shareMissing.json()).error).toBe("share_files_missing");
+  });
+
+  it("puts Bearer before ?key= in copy_for_ai, and turns off invocation logs in the wrangler config", async () => {
+    const { token } = await member();
+    const item = await uploaded(token);
+    const created = await share(token, [item.id]);
+    const text = created.copy_for_ai;
+    expect(text.indexOf("Authorization: Bearer")).toBeGreaterThan(-1);
+    expect(text.indexOf("Authorization: Bearer")).toBeLessThan(text.indexOf(`?key=${created.key}`));
+    expect(text).toContain("10 分钟");
+    const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8")
+      .split("\n").filter((line) => !line.trim().startsWith("//")).join("\n"));
+    expect(config.observability.logs.invocation_logs).toBe(false);
   });
 });

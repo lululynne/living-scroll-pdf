@@ -5,9 +5,14 @@
   "compatibility_date": "2026-11-24",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
+  // Invocation logs record the full request URL, which for the ?key= share
+  // door would include the key. console output stays on (and is redacted).
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 1
+    "head_sampling_rate": 1,
+    "logs": {
+      "invocation_logs": false
+    }
   },
   "vars": {
     "WEB_ORIGIN": "https://scroll.mymomentsmaker.com",
