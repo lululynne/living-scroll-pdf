@@ -116,6 +116,7 @@ class FakeR2 {
     return { objects: page.map((key) => ({ key, size: this.objects.get(key).bytes.length })), truncated, cursor: truncated ? String(start + limit) : undefined };
   }
   keysFor(accountId) { return [...this.objects.keys()].filter((key) => key.startsWith(`u/${accountId}/`)); }
+  trashKeysFor(accountId) { return [...this.objects.keys()].filter((key) => key.startsWith(`trash/u/${accountId}/`)); }
 }
 
 const r2 = new FakeR2();
@@ -134,6 +135,8 @@ const env = {
   AUTH_REQUEST_WINDOW_SECONDS: "900",
   APPLE_BUNDLE_ID: "io.github.lululynne.livingscrollpdf.ios",
   APPLE_ENVIRONMENTS: "Sandbox,Production",
+  // Revision 19: cleanup is off unless set. Most tests here exercise it; the revision 19 block also runs with it unset.
+  CLOUD_PURGE_ENABLED: "1",
 };
 const API = "https://api.scroll.mymomentsmaker.com";
 const DAY = 86400;
@@ -474,9 +477,16 @@ describe("cloud space", () => {
     expect(marks().notice_1d_at).toBe(now);
 
     now = graceEnds;
+    // Revision 19: stage one moves the objects to trash and marks the row.
+    expect((await runScheduled(env, now, { cloudNotifier: notifier })).purged).toBe(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(r2.trashKeysFor(lapsed.accountId)).toEqual([`trash/u/${lapsed.accountId}/${item.id}/${now}/original`]);
+    expect(env.DB.prepare("SELECT trashed_at FROM cloud_items WHERE id = ?").bind(item.id).first().trashed_at).toBe(now);
+    now += 7 * DAY;
     const result = await runScheduled(env, now, { cloudNotifier: notifier });
     expect(result.purged).toBe(1);
     expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS n FROM cloud_items WHERE account_id = ?").bind(lapsed.accountId).first().n).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS n FROM share_packages WHERE account_id = ?").bind(lapsed.accountId).first().n).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS n FROM share_items").first().n).toBe(0);
@@ -1284,8 +1294,13 @@ describe("revision 2: cron claims", () => {
     expect((await runScheduled(env, now)).purged).toBe(0);
     expect(r2.keysFor(lapsed.accountId)).toHaveLength(1);
     env.DB.prepare("UPDATE cloud_accounts SET purge_claimed_at = ? WHERE account_id = ?").bind(now - 30 * 60, lapsed.accountId).run();
-    expect((await runScheduled(env, now)).purged).toBe(1);
+    expect((await runScheduled(env, now)).purged).toBe(0); // revision 19: stage one, to trash
     expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(1);
+    expect(cloudRow(lapsed.accountId).purge_claimed_at).toBeNull();
+    now += 7 * DAY;
+    expect((await runScheduled(env, now)).purged).toBe(1);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(0);
     expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
     expect(cloudRow(lapsed.accountId).purge_claimed_at).toBeNull();
   });
@@ -1333,18 +1348,25 @@ describe("revision 2: cron claims", () => {
     }
     let runs = 0;
     let purged = 0;
-    while (count("cloud_items") > 0) {
-      runs += 1;
-      expect(runs).toBeLessThan(20);
-      const counted = countedEnv();
-      const result = await runScheduled(counted.env, now);
-      expect(result.checked).toBeLessThanOrEqual(100);
-      expect(counted.counter.n).toBeLessThan(1000);
-      expect(result.queries).toBe(counted.counter.n);
-      purged += result.purged;
-    }
-    expect(purged).toBe(total);
+    const until0 = async (where) => {
+      while (count(`cloud_items${where}`) > 0) {
+        runs += 1;
+        expect(runs).toBeLessThan(30);
+        const counted = countedEnv();
+        const result = await runScheduled(counted.env, now);
+        expect(result.checked).toBeLessThanOrEqual(100);
+        expect(counted.counter.n).toBeLessThan(1000);
+        expect(result.queries).toBe(counted.counter.n);
+        purged += result.purged;
+      }
+    };
+    // Revision 19: stage one (to trash) for every account, then stage two 7 days later.
+    await until0(" WHERE trashed_at IS NULL");
+    expect(purged).toBe(0);
     expect(runs).toBeGreaterThanOrEqual(3);
+    now += 7 * DAY;
+    await until0("");
+    expect(purged).toBe(total);
     expect(r2.objects.size).toBe(0);
     expect(count("cloud_items")).toBe(0);
   });
@@ -1356,14 +1378,23 @@ describe("revision 2: cron claims", () => {
     const errors = [];
     vi.spyOn(console, "error").mockImplementation((line) => { errors.push(String(line)); });
     const first = await runScheduled(env, now);
-    expect(first).toMatchObject({ purged: 2, failed: 1, wrapped: true });
+    expect(first).toMatchObject({ purged: 0, failed: 1, wrapped: true });
     expect(errors.some((line) => line.includes("cloud_maintenance_account_failed") && line.includes("acct-b"))).toBe(true);
     expect(r2.keysFor("acct-b")).toHaveLength(1);
+    expect(r2.trashKeysFor("acct-a")).toHaveLength(1);
     expect(cloudRow("acct-b").purge_claimed_at).toBeNull();
     r2.failDeleteFor = null;
-    const second = await runScheduled(env, now + 60);
-    expect(second.purged).toBe(1);
+    // Revision 19, 7 days on: a and c leave trash. b's original never moved, so b goes back to untrashed, moves again, and waits.
+    now += 7 * DAY;
+    expect((await runScheduled(env, now)).purged).toBe(2);
+    expect(r2.keysFor("acct-b")).toHaveLength(1);
+    expect((await runScheduled(env, now + 60)).purged).toBe(0);
+    expect(r2.keysFor("acct-b")).toHaveLength(0);
+    expect(r2.trashKeysFor("acct-b")).toHaveLength(1);
+    now += 7 * DAY + 60;
+    expect((await runScheduled(env, now)).purged).toBe(1);
     expect(count("cloud_items")).toBe(0);
+    expect(r2.objects.size).toBe(0);
   });
 
   it("sends a reminder before marking it; a failed send leaves it unmarked and the run goes on", async () => {
@@ -1776,13 +1807,15 @@ describe("revision 4: in-flight uploads outlive account deletion", () => {
     r2.objects.set(p2, { bytes: new Uint8Array([1]), httpMetadata: {} });
     env.DB.prepare("INSERT INTO pending_uploads (item_id, account_id, object_key, created_at) VALUES (?, ?, ?, ?)")
       .bind("p2", lapsed.accountId, p2, now).run();
-    expect((await runScheduled(env, now)).purged).toBe(1);
-    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
-    expect(r2.objects.has(p2)).toBe(false);
-    // The cleanup batch left the row; once old enough the reclaim sees the object gone and drops it.
+    // Revision 19: the cleanup leaves pending uploads to the reclaim (24 hours), which removes object and row.
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    expect(r2.objects.has(p2)).toBe(true);
     expect(count("pending_uploads WHERE item_id = 'p2'")).toBe(1);
     expect((await runScheduled(env, now + DAY)).reclaimed).toBe(1);
+    expect(r2.objects.has(p2)).toBe(false);
     expect(count("pending_uploads WHERE item_id = 'p2'")).toBe(0);
+    expect((await runScheduled(env, now + 7 * DAY)).purged).toBe(1);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
   });
 });
 
@@ -1810,7 +1843,7 @@ describe("revision 4: renewal racing a started cleanup", () => {
     expect(response.status).toBe(200);
   }
 
-  it("revision 18: a renewal during the R2 deletes stops the purge; the deleted item's row went with its objects, the share stays", async () => {
+  it("revision 18 (revision 19: the batch comes back): a renewal while the originals are being deleted stops the purge and restores the whole batch", async () => {
     const lapsed = await lapsedWithShare("renew-during-delete@example.com");
     now = lapsed.graceEnds + 1;
     let renewed = false;
@@ -1826,14 +1859,17 @@ describe("revision 4: renewal racing a started cleanup", () => {
       return r2.delete(keys);
     };
     vi.spyOn(console, "error").mockImplementation(() => {});
+    const before = r2.objects.get(`u/${lapsed.accountId}/${lapsed.item.id}/original`).bytes.slice();
     const result = await runScheduled({ ...env, SCROLL_CLOUD: bucket }, now);
     expect(renewed).toBe(true);
     expect(result.purged).toBe(0);
-    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(r2.objects.get(`u/${lapsed.accountId}/${lapsed.item.id}/original`).bytes).toEqual(before);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ? AND trashed_at IS NULL", lapsed.accountId)).toBe(1);
     const list = await call("/cloud/items", {}, lapsed.token);
     expect(list.status).toBe(200);
-    expect((await list.json()).items).toEqual([]);
-    expect(count("share_items")).toBe(0);
+    expect((await list.json()).items.map((item) => item.id)).toEqual([lapsed.item.id]);
+    expect(count("share_items")).toBe(1);
     expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(1);
     expect(cloudRow(lapsed.accountId).purge_started_at).toBeNull();
     // Renewed: uploads work again.
@@ -2203,11 +2239,15 @@ describe("revision 6", () => {
     const item = await uploaded(session.token);
     const link = await share(session.token, [item.id], { expires_in: "never" });
     now = START + DAY + 30 * DAY + 1;
-    env.DB.failBatch = (statements) => statements.some((statement) => String(statement.sql).includes("DELETE FROM share_packages WHERE account_id = ?1 AND"));
+    const startedAt = now;
     vi.spyOn(console, "error").mockImplementation(() => {});
+    // Revision 19: stage one to trash; the final batch comes with stage two, 7 days later.
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    now += 7 * DAY;
+    env.DB.failBatch = (statements) => statements.some((statement) => String(statement.sql).includes("DELETE FROM share_packages WHERE account_id = ?1 AND"));
     expect((await runScheduled(env, now)).purged).toBe(0);
     env.DB.failBatch = null;
-    expect(cloudRow(session.accountId).purge_started_at).toBe(now);
+    expect(cloudRow(session.accountId).purge_started_at).toBe(startedAt);
     // Revision 18: an item's row goes right after its objects, in the R2 batch, not in the final batch.
     expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(0);
     expect(count("share_packages WHERE id = ? AND expires_at IS NULL", link.share.id)).toBe(1);
@@ -2236,12 +2276,17 @@ describe("revision 5: reads during a started purge", () => {
     const item = await uploaded(session.token);
     const link = await share(session.token, [item.id], { expires_in: "30d" });
     now = START + DAY + 30 * DAY + 1;
-    env.DB.failBatch = (statements) => statements.some((statement) => String(statement.sql).includes("DELETE FROM share_packages WHERE account_id = ?1 AND"));
+    const startedAt = now;
     vi.spyOn(console, "error").mockImplementation(() => {});
+    // Revision 19: stage one to trash; the final batch comes with stage two, 7 days later.
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    now += 7 * DAY;
+    env.DB.failBatch = (statements) => statements.some((statement) => String(statement.sql).includes("DELETE FROM share_packages WHERE account_id = ?1 AND"));
     expect((await runScheduled(env, now)).purged).toBe(0);
     env.DB.failBatch = null;
     expect(r2.keysFor(session.accountId)).toHaveLength(0);
-    expect(cloudRow(session.accountId).purge_started_at).toBe(now);
+    expect(r2.trashKeysFor(session.accountId)).toHaveLength(0);
+    expect(cloudRow(session.accountId).purge_started_at).toBe(startedAt);
     // Revision 18: the item's row went with its objects.
     expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(0);
 
@@ -3878,11 +3923,12 @@ describe("revision 18: cloud retention only grows; only a refund or revocation s
     expect(original(accountId, item.id)).toBe(true);
     expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(1);
     // Past the yearly end plus the grace it goes.
-    expect((await runScheduled(env, yearlyEnds + 30 * DAY + 1)).purged).toBe(1);
+    expect((await runScheduled(env, yearlyEnds + 30 * DAY + 1)).purged).toBe(0); // revision 19: to trash first
     expect(original(accountId, item.id)).toBe(false);
+    expect(r2.trashKeysFor(accountId)).toHaveLength(1);
   });
 
-  it("codex review 15 case 2: an Apple renewal during the cron's R2 deletes stops it before the next batch", async () => {
+  it("codex review 15 case 2 (revision 19: nothing is lost): an Apple renewal during the cron's first move stops it and every original comes back", async () => {
     const { token, accountId } = await login("r18-apple-race@example.com");
     expect((await appleNotify("SUBSCRIBED", accountId, "orig_r18_race", now + DAY)).status).toBe(200);
     expect((await call("/me", {}, token)).status).toBe(200);
@@ -3899,15 +3945,14 @@ describe("revision 18: cloud retention only grows; only a refund or revocation s
     vi.spyOn(console, "error").mockImplementation(() => {});
     const result = await runScheduled({ ...env, SCROLL_CLOUD: bucket }, now);
     expect(result.purged).toBe(0);
-    expect(calls).toBe(1); // no R2 delete after the renewal
-    const kept = ids.filter((id) => original(accountId, id));
-    expect(kept).toHaveLength(70); // the first batch of 50 was already on its way
-    // Rows follow the objects: the 50 deleted are gone, the 70 kept remain.
-    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(70);
-    expect(cloudRow(accountId)).toMatchObject({ purge_claimed_at: null, purge_started_at: null, purge_aborted_at: now });
+    // The first batch of 25 was being deleted when the renewal came; it is copied back from trash.
+    expect(ids.filter((id) => original(accountId, id))).toHaveLength(120);
+    expect(r2.trashKeysFor(accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ? AND trashed_at IS NULL", accountId)).toBe(120);
+    expect(cloudRow(accountId)).toMatchObject({ purge_claimed_at: null, purge_started_at: null, purge_aborted_at: now, trash_moving_at: null });
     // Later runs leave the renewed account alone.
     await runScheduled(env, now + DAY);
-    expect(ids.filter((id) => original(accountId, id))).toHaveLength(70);
+    expect(ids.filter((id) => original(accountId, id))).toHaveLength(120);
   });
 
   it("codex review 15 case 3: a 16 day Apple billing grace keeps the cloud 16 days longer after GRACE_PERIOD_EXPIRED", async () => {
@@ -3928,8 +3973,9 @@ describe("revision 18: cloud retention only grows; only a refund or revocation s
     expect(original(accountId, item.id)).toBe(true);
     await runScheduled(env, graceEnds + 30 * DAY - 60);
     expect(original(accountId, item.id)).toBe(true);
-    expect((await runScheduled(env, graceEnds + 30 * DAY + 1)).purged).toBe(1);
+    expect((await runScheduled(env, graceEnds + 30 * DAY + 1)).purged).toBe(0); // revision 19: to trash first
     expect(original(accountId, item.id)).toBe(false);
+    expect(r2.trashKeysFor(accountId)).toHaveLength(1);
   });
 
   it("an Apple refund shortens retention to the refund; an expiry does not; a Paddle end stays", async () => {
@@ -3944,8 +3990,9 @@ describe("revision 18: cloud retention only grows; only a refund or revocation s
     expect(retain(accountId)).toBe(refundedAt);
     await runScheduled(env, refundedAt + 30 * DAY - 60);
     expect(original(accountId, item.id)).toBe(true);
-    expect((await runScheduled(env, refundedAt + 30 * DAY + 1)).purged).toBe(1);
+    expect((await runScheduled(env, refundedAt + 30 * DAY + 1)).purged).toBe(0); // revision 19: to trash first
     expect(original(accountId, item.id)).toBe(false);
+    expect(r2.trashKeysFor(accountId)).toHaveLength(1);
 
     // A refund does not drop the Paddle side, even one only an old account row held.
     const other = await login("r18-refund-paddle@example.com");
@@ -3964,5 +4011,243 @@ describe("revision 18: cloud retention only grows; only a refund or revocation s
     expect((await appleNotify("SUBSCRIBED", other.accountId, "orig_r18_refund_b", now + 30 * DAY)).status).toBe(200);
     expect((await appleNotify("REVOKE", other.accountId, "orig_r18_refund_b", now + 30 * DAY)).status).toBe(200);
     expect(retain(other.accountId)).toBe(now + 365 * DAY);
+  });
+});
+
+describe("revision 19: cleanup off by default, then trash first and delete 7 days later", () => {
+  const offEnv = () => { const { CLOUD_PURGE_ENABLED, ...rest } = env; return rest; };
+  const originalKey = (accountId, itemId) => `u/${accountId}/${itemId}/original`;
+  const thumbKey = (accountId, itemId) => `u/${accountId}/${itemId}/thumb`;
+  const trashedAt = (itemId) => env.DB.prepare("SELECT trashed_at FROM cloud_items WHERE id = ?").bind(itemId).first()?.trashed_at ?? null;
+
+  /** A member until START + DAY with one item (original and thumb) in a dated share; the grace ends 30 days later. */
+  async function lapsedAccount(email, items = 1) {
+    const session = await member(email, START + DAY);
+    const ids = [];
+    for (let i = 0; i < items; i += 1) {
+      const item = await uploaded(session.token, png(640, 4000, 64 + i));
+      r2.objects.set(thumbKey(session.accountId, item.id), { bytes: new Uint8Array([7, i & 0xff]), httpMetadata: { contentType: "image/jpeg" } });
+      ids.push(item.id);
+    }
+    const link = await share(session.token, ids.slice(0, 1), { expires_in: "30d" });
+    const bytes = new Map([...r2.objects].filter(([key]) => key.startsWith(`u/${session.accountId}/`)).map(([key, value]) => [key, value.bytes.slice()]));
+    return { ...session, ids, link, bytes, graceEnds: START + DAY + 30 * DAY };
+  }
+
+  /** Every original and thumb of the account is at its key with its bytes, and nothing is left in trash. */
+  function expectRestored(lapsed) {
+    for (const [key, bytes] of lapsed.bytes) expect(r2.objects.get(key)?.bytes, key).toEqual(bytes);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ? AND trashed_at IS NULL AND deleted_at IS NULL", lapsed.accountId)).toBe(lapsed.ids.length);
+  }
+
+  async function renewByPaddle(accountId, eventId) {
+    const subscription = activePaddleSubscription(accountId, `sub_${eventId}`);
+    const response = await sendPaddle(JSON.stringify({
+      event_id: eventId,
+      event_type: "transaction.completed",
+      occurred_at: new Date((now + 1) * 1000).toISOString(),
+      data: {
+        id: `txn_${eventId}`, subscription_id: subscription, customer_id: `ctm_${eventId}`,
+        items: [{ price: { id: "pri_test_monthly" } }],
+        billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+      },
+    }));
+    expect(response.status).toBe(200);
+  }
+
+  it("with CLOUD_PURGE_ENABLED unset the cron still reminds and marks, but keeps every original and row", async () => {
+    const lapsed = await lapsedAccount("r19-off@example.com", 2);
+    const notices = [];
+    const notifier = { async notifyCloudExpiry(notice) { notices.push(notice.stage); } };
+    const logs = [];
+    vi.spyOn(console, "log").mockImplementation((line) => { logs.push(String(line)); });
+    now = lapsed.graceEnds - 7 * DAY;
+    await runScheduled(offEnv(), now, { cloudNotifier: notifier });
+    expect(notices).toEqual(["7d"]);
+    expect(cloudRow(lapsed.accountId).notice_7d_at).toBe(now);
+    for (const at of [lapsed.graceEnds + 1, lapsed.graceEnds + 8 * DAY, lapsed.graceEnds + 90 * DAY]) {
+      now = at;
+      expect((await runScheduled(offEnv(), now, { cloudNotifier: notifier })).purged).toBe(0);
+    }
+    for (const [key, bytes] of lapsed.bytes) expect(r2.objects.get(key)?.bytes).toEqual(bytes);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ? AND trashed_at IS NULL", lapsed.accountId)).toBe(2);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(1);
+    expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_claimed_at: null, purge_started_at: null });
+    expect(logs.some((line) => line.includes("cloud_purge_disabled") && line.includes(lapsed.accountId))).toBe(true);
+    // "0" or any other value is off as well.
+    expect((await runScheduled({ ...env, CLOUD_PURGE_ENABLED: "0" }, now)).purged).toBe(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(4);
+  });
+
+  it("with it off, a purge left started by an earlier enabled run does not go on", async () => {
+    const lapsed = await lapsedAccount("r19-off-started@example.com", 30);
+    now = lapsed.graceEnds + 1;
+    // Enabled: the first run's copy budget moves some batches, then the switch is turned off.
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    const startedAt = cloudRow(lapsed.accountId).purge_started_at;
+    expect(startedAt).toBe(now);
+    const trashed = count("cloud_items WHERE account_id = ? AND trashed_at IS NOT NULL", lapsed.accountId);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    for (const at of [now + DAY, now + 8 * DAY, now + 30 * DAY]) expect((await runScheduled(offEnv(), at)).purged).toBe(0);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(30);
+    expect(count("cloud_items WHERE account_id = ? AND trashed_at IS NOT NULL", lapsed.accountId)).toBe(trashed);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(trashed * 2);
+  });
+
+  it("enabled: stage one only moves to trash; stage two deletes 7 days later", async () => {
+    const lapsed = await lapsedAccount("r19-two-stage@example.com", 2);
+    const other = await member("r19-two-stage-member@example.com", START + 365 * DAY);
+    const kept = await uploaded(other.token);
+    now = lapsed.graceEnds + 1;
+    const movedAt = now;
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    const expected = lapsed.ids.flatMap((id) => [`trash/u/${lapsed.accountId}/${id}/${movedAt}/original`, `trash/u/${lapsed.accountId}/${id}/${movedAt}/thumb`]);
+    expect(r2.trashKeysFor(lapsed.accountId).sort()).toEqual(expected.sort());
+    for (const [key, bytes] of lapsed.bytes) {
+      const [, , id, variant] = key.split("/");
+      expect(r2.objects.get(`trash/u/${lapsed.accountId}/${id}/${movedAt}/${variant}`).bytes).toEqual(bytes);
+    }
+    for (const id of lapsed.ids) expect(trashedAt(id)).toBe(movedAt);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(1);
+    expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_started_at: movedAt, purge_claimed_at: null, trash_moving_at: null });
+
+    // Still in trash just before the 7 days are up.
+    expect((await runScheduled(env, movedAt + 7 * DAY - 60)).purged).toBe(0);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(4);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(2);
+
+    now = movedAt + 7 * DAY;
+    expect((await runScheduled(env, now)).purged).toBe(1);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(0);
+    expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_started_at: null, purge_claimed_at: null });
+    expect(r2.keysFor(other.accountId)).toEqual([originalKey(other.accountId, kept.id)]);
+  });
+
+  it("a renewal inside the 7 days moves every original back, whole, and the cron leaves it alone", async () => {
+    const lapsed = await lapsedAccount("r19-renew-trash@example.com", 3);
+    now = lapsed.graceEnds + 1;
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    now += 3 * DAY;
+    await renewByPaddle(lapsed.accountId, "evt_r19_trash");
+    expectRestored(lapsed);
+    expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_started_at: null, purge_claimed_at: null });
+    expect(count("share_items")).toBe(1);
+    const download = await call(`/cloud/items/${lapsed.ids[0]}/download`, {}, lapsed.token);
+    expect(download.status).toBe(200);
+    expect(new Uint8Array(await download.arrayBuffer())).toEqual(lapsed.bytes.get(originalKey(lapsed.accountId, lapsed.ids[0])));
+    for (const at of [now + DAY, now + 8 * DAY]) expect((await runScheduled(env, at)).purged).toBe(0);
+    expectRestored(lapsed);
+  });
+
+  it("an Apple renewal inside the 7 days restores as well", async () => {
+    const appleChain = makeChain();
+    const lapsed = await lapsedAccount("r19-apple@example.com", 2);
+    now = lapsed.graceEnds + 1;
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    now += DAY;
+    const transaction = {
+      transactionId: "tx_r19", originalTransactionId: "orig_r19", bundleId: env.APPLE_BUNDLE_ID,
+      productId: "io.github.lululynne.livingscrollpdf.ios.member.monthly", expiresDate: (now + 30 * DAY) * 1000,
+      appAccountToken: lapsed.accountId, environment: "Sandbox", signedDate: now * 1000,
+    };
+    const payload = {
+      notificationType: "SUBSCRIBED", notificationUUID: crypto.randomUUID(), signedDate: now * 1000,
+      data: {
+        bundleId: env.APPLE_BUNDLE_ID, environment: "Sandbox",
+        signedTransactionInfo: signJws(transaction, appleChain),
+        signedRenewalInfo: signJws({ originalTransactionId: "orig_r19", autoRenewStatus: 1, environment: "Sandbox" }, appleChain),
+      },
+    };
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const response = await handleRequest(request("/apple/notifications", { method: "POST", body: JSON.stringify({ signedPayload: signJws(payload, appleChain) }) }),
+      env, () => now, { emailSender, paddleClient: paddle, appleRootDer: appleChain.rootDer });
+    expect(response.status).toBe(200);
+    expectRestored(lapsed);
+  });
+
+  it("a renewal while a batch is being copied to trash: the batch stays whole and nothing is left in trash", async () => {
+    const lapsed = await lapsedAccount("r19-mid-copy@example.com", 30);
+    now = lapsed.graceEnds + 1;
+    let puts = 0;
+    r2.onPut = async (key) => {
+      if (!key.startsWith("trash/")) return;
+      puts += 1;
+      if (puts === 7) { r2.onPut = null; await renewByPaddle(lapsed.accountId, "evt_r19_mid_copy"); }
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    expect(puts).toBe(7);
+    expectRestored(lapsed);
+    expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_started_at: null, purge_claimed_at: null, trash_moving_at: null });
+  });
+
+  it("a renewal while the originals of a batch are being deleted: the batch is copied back before the lease ends", async () => {
+    const lapsed = await lapsedAccount("r19-mid-delete@example.com", 30);
+    now = lapsed.graceEnds + 1;
+    let hit = false;
+    const bucket = Object.create(r2);
+    bucket.delete = async (keys) => {
+      const list = [].concat(keys);
+      if (!hit && list.some((key) => key.startsWith("u/"))) {
+        hit = true;
+        // Half the batch is gone when the renewal lands; its restore sees the lease and keeps the trash copies.
+        await r2.delete(list.slice(0, 25));
+        await renewByPaddle(lapsed.accountId, "evt_r19_mid_delete");
+        expect(r2.trashKeysFor(lapsed.accountId).length).toBeGreaterThan(0);
+        return r2.delete(list.slice(25));
+      }
+      return r2.delete(keys);
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await runScheduled({ ...env, SCROLL_CLOUD: bucket }, now)).purged).toBe(0);
+    expect(hit).toBe(true);
+    expectRestored(lapsed);
+    expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_started_at: null, trash_moving_at: null });
+  });
+
+  it("a restore that fails is retried by the cron until every original is back", async () => {
+    const lapsed = await lapsedAccount("r19-retry@example.com", 2);
+    now = lapsed.graceEnds + 1;
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    now += DAY;
+    const errors = [];
+    vi.spyOn(console, "error").mockImplementation((line) => { errors.push(String(line)); });
+    r2.failGet = new Error("r2 get down");
+    await renewByPaddle(lapsed.accountId, "evt_r19_retry");
+    expect(errors.some((line) => line.includes("cloud_restore_failed"))).toBe(true);
+    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(4);
+    expect(count("cloud_items WHERE account_id = ? AND trashed_at IS NOT NULL", lapsed.accountId)).toBe(2);
+    // Still failing: the cron keeps everything in trash and tries again next time.
+    expect((await runScheduled(env, now + 60)).restored).toBe(0);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(4);
+    r2.failGet = null;
+    // Well past the 7 days: a stopped cleanup is never finished, only restored.
+    expect((await runScheduled(env, now + 10 * DAY)).restored).toBe(2);
+    expectRestored(lapsed);
+  });
+
+  it("a restore keeps an item the customer deleted deleted, and account deletion removes trash too", async () => {
+    const lapsed = await lapsedAccount("r19-deleted@example.com", 2);
+    const gone = await lapsedAccount("r19-delete-account@example.com", 1);
+    now = lapsed.graceEnds + 1;
+    expect((await runScheduled(env, now)).purged).toBe(0);
+    env.DB.prepare("UPDATE cloud_items SET deleted_at = ? WHERE id = ?").bind(now, lapsed.ids[1]).run();
+    now += DAY;
+    await renewByPaddle(lapsed.accountId, "evt_r19_deleted");
+    expect(r2.objects.has(originalKey(lapsed.accountId, lapsed.ids[0]))).toBe(true);
+    expect(r2.objects.has(originalKey(lapsed.accountId, lapsed.ids[1]))).toBe(false);
+    expect(r2.trashKeysFor(lapsed.accountId)).toHaveLength(0);
+
+    expect(r2.trashKeysFor(gone.accountId)).toHaveLength(2);
+    expect((await call("/account", { method: "DELETE" }, gone.token)).status).toBe(200);
+    expect(r2.trashKeysFor(gone.accountId)).toHaveLength(0);
   });
 });

@@ -19,10 +19,15 @@ CREATE TABLE IF NOT EXISTS cloud_items (
   width INTEGER,
   height INTEGER,
   created_at INTEGER NOT NULL,
-  deleted_at INTEGER
+  deleted_at INTEGER,
+  -- Revision 19: the first cleanup stage moved this item's objects to
+  -- trash/u/<account_id>/<id>/<trashed_at>/. The second stage deletes them 7
+  -- days later; a restore moves them back and sets this to NULL.
+  trashed_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS cloud_items_account ON cloud_items(account_id, deleted_at, created_at);
+CREATE INDEX IF NOT EXISTS cloud_items_trashed ON cloud_items(account_id) WHERE trashed_at IS NOT NULL;
 
 -- Per-account cloud settings. quota_bytes NULL means the default (100 MiB).
 -- notice_* hold the lapse reminder state for one grace period. When the grace
@@ -47,7 +52,12 @@ CREATE TABLE IF NOT EXISTS cloud_accounts (
   purge_started_at INTEGER,
   -- A membership write found a claim or a started purge and stopped it
   -- (revision 18). The next cron run decides again from cloud_retain_until.
-  purge_aborted_at INTEGER
+  purge_aborted_at INTEGER,
+  -- Revision 19: the cron is moving one batch to trash (copy, then delete the
+  -- originals). A restore that sees it fresh (under 30 minutes) copies back
+  -- but keeps the trash copies and trashed_at; the cron restores that batch
+  -- itself if the purge was stopped meanwhile. Not cleared by membership writes.
+  trash_moving_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS share_packages (

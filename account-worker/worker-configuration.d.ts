@@ -15,6 +15,7 @@ interface Env {
   SESSION_PEPPER: string;
   APPLE_BUNDLE_ID?: string;
   APPLE_ENVIRONMENTS?: string;
+  CLOUD_PURGE_ENABLED?: string;
   TEST_MIGRATIONS?: Array<{ name: string; queries: string[] }>;
 }
 
