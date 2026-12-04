@@ -238,6 +238,26 @@ describe("account, auth, quota, billing, and deletion", () => {
     }
   });
 
+  it("gets one Paddle subscription by id in any status; a non-2xx or a mismatched answer throws (revision 17)", async () => {
+    const base = "https://sandbox-api.paddle.com";
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { id: "sub_a", status: "canceled", scheduled_change: null } }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { id: "sub_b", status: "active", scheduled_change: { action: "cancel" } } }), { status: 200 }))
+      .mockResolvedValueOnce(new Response("{}", { status: 404 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { id: "sub_other", status: "active" } }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new FetchPaddleClient("test-paddle-api-key", base);
+      await expect(client.getSubscription("sub_a")).resolves.toEqual({ id: "sub_a", status: "canceled", scheduledChange: null });
+      expect(fetchMock.mock.calls[0][0]).toBe(`${base}/subscriptions/sub_a`);
+      await expect(client.getSubscription("sub_b")).resolves.toEqual({ id: "sub_b", status: "active", scheduledChange: "cancel" });
+      await expect(client.getSubscription("sub_gone")).rejects.toThrow(/404/);
+      await expect(client.getSubscription("sub_c")).rejects.toThrow(/malformed/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("verifies codes, stores a session hash, renews, and logs out", async () => {
     const requested = await call("/auth/request-code", { method: "POST", body: JSON.stringify({ email: "Person@Example.com" }) });
     expect(await body(requested)).toEqual({ ok: true });

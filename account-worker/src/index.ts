@@ -498,7 +498,7 @@ async function cloudMembership(db: D1Database, accountId: string, now: number): 
   return (await cloudMembershipMany(db, [accountId], now)).get(accountId) ?? null;
 }
 
-/** cloudMembership for many accounts: two queries per 50 accounts. */
+/** cloudMembership for many accounts: three queries per 50 accounts. */
 async function cloudMembershipMany(db: D1Database, accountIds: string[], now: number): Promise<Map<string, MembershipSnapshot | null>> {
   const result = new Map<string, MembershipSnapshot | null>();
   for (const part of chunks([...new Set(accountIds)], 50)) {
@@ -508,11 +508,19 @@ async function cloudMembershipMany(db: D1Database, accountIds: string[], now: nu
     const ios = await db.prepare(
       `SELECT account_id, plan, member_until FROM entitlements WHERE platform = 'ios' AND account_id IN (${placeholders})`,
     ).bind(...part).all<{ account_id: string; plan: string; member_until: string | null }>();
+    // Recomputed here too, not taken from the account row alone: every Paddle
+    // subscription counts on its own until its period ends.
+    const paddleRows = await db.prepare(
+      `SELECT account_id, current_period_ends_at FROM subscriptions WHERE source = 'paddle' AND account_id IN (${placeholders})`,
+    ).bind(...part).all<{ account_id: string; current_period_ends_at: string | null }>();
     for (const id of part) result.set(id, null);
     for (const account of accounts.results) {
       const rows = ios.results.filter((row) => row.account_id === account.id);
-      const active = membershipIsActive(account, now) || rows.some((row) => iosIsActive(row, now));
-      const ends = [untilSeconds(account.member_until), ...rows.map((row) => untilSeconds(row.member_until))]
+      const paddleEnds = paddleRows.results.filter((row) => row.account_id === account.id)
+        .map((row) => untilSeconds(row.current_period_ends_at)).filter((value): value is number => value !== null);
+      const active = membershipIsActive(account, now) || paddleEnds.some((end) => end > now)
+        || rows.some((row) => iosIsActive(row, now));
+      const ends = [untilSeconds(account.member_until), ...paddleEnds, ...rows.map((row) => untilSeconds(row.member_until))]
         .filter((value): value is number => value !== null);
       result.set(account.id, { email: account.email, active, endsAt: ends.length > 0 ? Math.max(...ends) : null });
     }
@@ -713,7 +721,8 @@ async function portal(request: Request, env: Env, now: number, origin: string, s
 /**
  * The customer id whose billing portal this account may open: from a hard
  * subscription row of the account, listed in account_paddle_customers under
- * this account alone, on no other account (account row or subscription row),
+ * this account alone (a deleted account's kept row counts as another
+ * account), on no other account (account row or subscription row),
  * and with no open hard_conflict on any subscription of that customer id. The
  * portal shows every subscription of a customer, so any doubt about one of
  * them closes it.
@@ -775,10 +784,13 @@ type PaddleLiveAnswer = "clear" | "billing" | "unavailable";
 
 /**
  * Asks Paddle whether any subscription tied to the account can still bill:
- * every customer id the account was ever seen with (account_paddle_customers,
- * the account row, its subscription rows), and by id every subscription row
- * without a customer id. Billing: active, trialing, past_due or paused without
- * a scheduled cancel. Any Paddle failure is "unavailable", never "clear".
+ * the subscriptions of every customer id the account was ever seen with
+ * (account_paddle_customers, the account row, its subscription rows), and,
+ * one GET each, every subscription id the account knows (its subscription
+ * rows and the subscriptions its checkout tickets were bound to). Paddle can
+ * move a subscription to a new customer id before any webhook says so; the
+ * GET by id still finds it. Billing: active, trialing, past_due or paused
+ * without a scheduled cancel. Any failed call is "unavailable", never "clear".
  */
 async function paddleStillBills(db: D1Database, client: PaddleClient, accountId: string): Promise<PaddleLiveAnswer> {
   const customers = (await db.prepare(
@@ -787,17 +799,19 @@ async function paddleStillBills(db: D1Database, client: PaddleClient, accountId:
      UNION SELECT paddle_customer_id FROM subscriptions
             WHERE account_id = ?1 AND source = 'paddle' AND paddle_customer_id IS NOT NULL`,
   ).bind(accountId).all<{ customer_id: string }>()).results.map((row) => row.customer_id);
-  const bare = (await db.prepare(
-    `SELECT id FROM subscriptions
-      WHERE account_id = ? AND source = 'paddle' AND paddle_customer_id IS NULL
-        AND substr(id, 1, 4) <> 'txn_' AND substr(id, 1, 12) <> 'transaction:'`,
+  const known = (await db.prepare(
+    `SELECT id FROM (
+       SELECT id FROM subscriptions WHERE account_id = ?1 AND source = 'paddle'
+       UNION SELECT subscription_id AS id FROM checkout_tickets WHERE account_id = ?1 AND subscription_id IS NOT NULL
+     ) WHERE substr(id, 1, 4) <> 'txn_' AND substr(id, 1, 12) <> 'transaction:' ORDER BY id`,
   ).bind(accountId).all<{ id: string }>()).results.map((row) => row.id);
   try {
-    const found = [
-      ...(customers.length ? await client.listSubscriptions({ customerIds: customers }) : []),
-      ...(bare.length ? await client.listSubscriptions({ subscriptionIds: bare }) : []),
-    ];
-    return found.some(paddleSubscriptionBills) ? "billing" : "clear";
+    const found = customers.length ? await client.listSubscriptions({ customerIds: customers }) : [];
+    if (found.some(paddleSubscriptionBills)) return "billing";
+    for (const id of known) {
+      if (paddleSubscriptionBills(await client.getSubscription(id))) return "billing";
+    }
+    return "clear";
   } catch (error) {
     console.error(JSON.stringify({ kind: "paddle_subscription_list_failed", error: String(error) }));
     return "unavailable";
@@ -981,13 +995,6 @@ async function applyPaddleMembership(
     return unattributed("account_deleting", customerId, email);
   }
   const existing = existingSubscription;
-  const sameSubscription = existing?.id === subscriptionId;
-  const endingEvent = eventType === "subscription.canceled" || eventType === "subscription.paused"
-    || eventType === "subscription.past_due" || endSeconds <= now;
-  const priorEndSeconds = account.member_until ? Math.floor(Date.parse(account.member_until) / 1000) : 0;
-  const effectiveEndSeconds = endingEvent && sameSubscription ? endSeconds : Math.max(priorEndSeconds, endSeconds);
-  const effectiveEndsAt = effectiveEndSeconds === endSeconds ? endsAt : new Date(effectiveEndSeconds * 1000).toISOString();
-  const member = effectiveEndSeconds > now;
   const isTransactionEvent = eventType.startsWith("transaction.");
   const status = isTransactionEvent
     ? existing?.status ?? "active"
@@ -1065,38 +1072,62 @@ async function applyPaddleMembership(
       keep(endsAt, existing?.current_period_ends_at), keep(occurred, existing?.occurred_at),
       now, keep<string | null>(eventID, existing?.event_id), rowAttribution,
       keep(cancelScheduled, existing?.cancel_scheduled)),
+    // Membership is recomputed from every Paddle subscription row of the
+    // account (this one just written): the latest end wins, so an event of
+    // one subscription never cuts short another. Only the event bookkeeping
+    // and the customer id follow event order.
     db.prepare(
       `UPDATE accounts
-          SET plan = ?, member_until = ?, membership_verified_at = ?, membership_event_at = ?, membership_event_id = ?,
-              paddle_customer_id = COALESCE(?, paddle_customer_id), updated_at = ?
-        WHERE id = ? AND (
-          membership_event_at IS NULL OR membership_event_at < ?
-          OR (membership_event_at = ? AND COALESCE(membership_event_id, '') < ?)
-        )`,
-    ).bind(member ? "member" : "free", effectiveEndsAt, now, occurred, eventID, accountCustomer, now,
-      account.id, occurred, occurred, eventID),
+          SET member_until = ${PADDLE_MEMBER_UNTIL_SQL},
+              plan = CASE WHEN ${PADDLE_MEMBER_END_SQL} > ?2 THEN 'member' ELSE 'free' END,
+              membership_verified_at = ?2,
+              paddle_customer_id = CASE WHEN ${ACCOUNT_EVENT_NEWER_SQL} THEN COALESCE(?5, paddle_customer_id) ELSE paddle_customer_id END,
+              membership_event_id = CASE WHEN ${ACCOUNT_EVENT_NEWER_SQL} THEN ?4 ELSE membership_event_id END,
+              membership_event_at = CASE WHEN ${ACCOUNT_EVENT_NEWER_SQL} THEN ?3 ELSE membership_event_at END,
+              updated_at = ?2
+        WHERE id = ?1`,
+    ).bind(account.id, now, occurred, eventID, accountCustomer),
     clearUnattributedStatement(db, subscriptionId),
     db.prepare(
       `INSERT INTO entitlements (
          account_id, platform, environment, source, plan, member_until, will_renew,
          original_transaction_id, event_at, event_id, updated_at
-       ) VALUES (?1, 'desktop', '', 'paddle', ?2, ?3, ?4, NULL, ?5, ?6, ?7)
+       ) VALUES (?1, 'desktop', '', 'paddle',
+                 CASE WHEN ${PADDLE_MEMBER_END_SQL} > ?7 THEN 'member' ELSE 'free' END, ${PADDLE_MEMBER_UNTIL_SQL},
+                 ?4, NULL, ?5, ?6, ?7)
        ON CONFLICT(account_id, platform, environment) DO UPDATE SET
          source = excluded.source,
          plan = excluded.plan,
          member_until = excluded.member_until,
-         will_renew = excluded.will_renew,
-         event_at = excluded.event_at,
-         event_id = excluded.event_id,
-         updated_at = excluded.updated_at
-       WHERE entitlements.event_at IS NULL
-          OR entitlements.event_at < excluded.event_at
-          OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
-    ).bind(account.id, member ? "member" : "free", effectiveEndsAt, paddleWillRenew(status), occurred, eventID, now),
+         will_renew = CASE WHEN ${ENTITLEMENT_EVENT_NEWER_SQL} THEN excluded.will_renew ELSE entitlements.will_renew END,
+         event_id = CASE WHEN ${ENTITLEMENT_EVENT_NEWER_SQL} THEN excluded.event_id ELSE entitlements.event_id END,
+         event_at = CASE WHEN ${ENTITLEMENT_EVENT_NEWER_SQL} THEN excluded.event_at ELSE entitlements.event_at END,
+         updated_at = excluded.updated_at`,
+    ).bind(account.id, null, null, paddleWillRenew(status), occurred, eventID, now),
+    // A membership that still runs (on any subscription) stops a pending cloud purge.
+    db.prepare(`UPDATE cloud_accounts SET purge_claimed_at = NULL
+       WHERE account_id = ?1 AND purge_claimed_at IS NOT NULL AND purge_started_at IS NULL
+         AND ${PADDLE_MEMBER_END_SQL} > ?2`).bind(account.id, now),
   );
-  if (member) statements.push(releasePurgeClaimStatement(db, account.id));
   return write();
 }
+
+/**
+ * The account's Paddle membership end, recomputed from its subscription rows
+ * (?1 is the account id): each subscription counts on its own, the latest
+ * current_period_ends_at wins. A canceled subscription's row ends when it
+ * was canceled, so it only lowers the end when no other subscription runs.
+ */
+const PADDLE_MEMBER_UNTIL_SQL = `(SELECT current_period_ends_at FROM subscriptions
+    WHERE account_id = ?1 AND source = 'paddle' AND strftime('%s', current_period_ends_at) IS NOT NULL
+    ORDER BY CAST(strftime('%s', current_period_ends_at) AS INTEGER) DESC LIMIT 1)`;
+/** PADDLE_MEMBER_UNTIL_SQL in unix seconds, 0 without any row. */
+const PADDLE_MEMBER_END_SQL = `COALESCE(CAST(strftime('%s', ${PADDLE_MEMBER_UNTIL_SQL}) AS INTEGER), 0)`;
+/** This event (?3 occurred_at, ?4 event id) is newer than the last one the account row recorded. */
+const ACCOUNT_EVENT_NEWER_SQL = `(membership_event_at IS NULL OR membership_event_at < ?3
+    OR (membership_event_at = ?3 AND COALESCE(membership_event_id, '') < ?4))`;
+const ENTITLEMENT_EVENT_NEWER_SQL = `(entitlements.event_at IS NULL OR entitlements.event_at < excluded.event_at
+    OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id))`;
 
 function paddleClientFor(env: Env, services: WorkerServices): PaddleClient {
   return services.paddleClient ?? new FetchPaddleClient(env.PADDLE_API_KEY || "", env.PADDLE_API_BASE || "https://api.paddle.com");
@@ -1455,7 +1486,9 @@ async function finishAccountDeletion(
     db.prepare("DELETE FROM checkout_tickets WHERE account_id = ?").bind(accountId),
     ...(email === null ? [] : [db.prepare("DELETE FROM auth_codes WHERE email = ?").bind(email)]),
     db.prepare("DELETE FROM subscriptions WHERE account_id = ?").bind(accountId),
-    db.prepare("DELETE FROM account_paddle_customers WHERE account_id = ?").bind(accountId),
+    // Kept, marked: a customer id this account shared stays shared (see portalCustomerId).
+    db.prepare("UPDATE account_paddle_customers SET account_deleted_at = ?2 WHERE account_id = ?1 AND account_deleted_at IS NULL")
+      .bind(accountId, now),
     db.prepare("DELETE FROM sessions WHERE account_id = ?").bind(accountId),
     db.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
   ];

@@ -696,7 +696,7 @@ export type MaintenanceResult = {
 const MAINTENANCE_PAGE = 100;
 /** Workers allow 1000 D1 queries per invocation. Keep a margin. */
 const MAINTENANCE_QUERY_BUDGET = 900;
-/** Upper bound of D1 statements one account can use (a purge uses 12, 13 when it fails and releases). */
+/** Upper bound of D1 statements one account can use (a purge uses 13, 14 when it fails and releases). */
 const MAINTENANCE_ACCOUNT_COST = 16;
 const MAINTENANCE_CURSOR = "account_cursor";
 /** Stuck deletions finished per run, and the D1 statements one may use (lookups plus the row batch). */

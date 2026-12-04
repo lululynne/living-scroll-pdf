@@ -1634,13 +1634,18 @@ async function paddleSubscriptionCreated(email, subscriptionId, eventId, service
  * right now (default: the shared stand-in, see paddleSays); listFails: the list call throws.
  * canceled stays empty: nothing on the server can cancel.
  */
-function trackingPaddle({ live = (filter) => paddle.listSubscriptions(filter), listFails = false } = {}) {
+function trackingPaddle({
+  live = (filter) => paddle.listSubscriptions(filter), byId = (id) => paddle.getSubscription(id), listFails = false,
+} = {}) {
   const canceled = [];
   const lists = [];
+  const gets = [];
   return {
     canceled,
     lists,
+    gets,
     async listSubscriptions(filter) { lists.push(filter); if (listFails) throw new Error("paddle down"); return live(filter); },
+    async getSubscription(id) { gets.push(id); if (listFails) throw new Error("paddle down"); return byId(id); },
     async getCustomerEmail() { return null; },
     async createPortal() { return "https://example.invalid/portal"; },
   };
@@ -1876,7 +1881,7 @@ describe("revision 4: one migration from an empty database", () => {
     const lockKey = fresh.prepare("PRAGMA table_info(share_locks)").all().filter((column) => column.pk > 0).map((column) => column.name);
     expect(lockKey).toEqual(["slug", "ip_hash"]);
     expect(columns("cloud_maintenance_state")).toEqual(["name", "value", "updated_at"]);
-    expect(columns("account_paddle_customers")).toEqual(["account_id", "customer_id", "first_seen_at"]);
+    expect(columns("account_paddle_customers")).toEqual(["account_id", "customer_id", "first_seen_at", "account_deleted_at"]);
     expect(columns("checkout_tickets")).toEqual(expect.arrayContaining(["subscription_id", "ticket_id"]));
     expect(fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'share_key_failures'").get()).toBeUndefined();
   });
@@ -3532,7 +3537,9 @@ describe("revision 16: deletion asks Paddle, tickets by id, customer ids only ad
     paddleSays("sub_r16_late", "canceled", null, "ctm_sub_r16_late");
     expect((await call("/account", { method: "DELETE" }, token, { paddleClient: client })).status).toBe(200);
     expect(count("accounts WHERE id = ?", accountId)).toBe(0);
-    expect(count("account_paddle_customers WHERE account_id = ?", accountId)).toBe(0);
+    // The customer id stays recorded under the deleted account, marked, nothing else kept.
+    expect(env.DB.prepare("SELECT * FROM account_paddle_customers WHERE account_id = ?").bind(accountId).all().results)
+      .toEqual([{ account_id: accountId, customer_id: "ctm_sub_r16_late", first_seen_at: expect.any(Number), account_deleted_at: now }]);
   });
 
   it("an abandoned checkout stops the deletion for 24 hours only", async () => {
@@ -3704,5 +3711,120 @@ describe("revision 16: deletion asks Paddle, tickets by id, customer ids only ad
     expect(response.status).toBe(409);
     expect((await response.json()).error).toBe("subscription_active");
     expect(cloudRow(accountId)).toBeNull();
+  });
+});
+
+describe("revision 17: customer ids outlive the account, deletion asks by subscription id, membership per subscription", () => {
+  function at(offset, eventId, eventType, data) {
+    return JSON.stringify({
+      event_id: eventId,
+      event_type: eventType,
+      occurred_at: new Date((now + offset) * 1000).toISOString(),
+      data: {
+        items: [{ price: { id: "pri_test_monthly" } }],
+        current_billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+        ...data,
+      },
+    });
+  }
+  const accountRow = (id) => env.DB.prepare("SELECT plan, member_until FROM accounts WHERE id = ?").bind(id).first();
+
+  it("codex review 14 case 1: one side of a shared customer id deletes its account; the other side's portal stays closed", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await login("r17-share-a@example.com");
+    const b = await login("r17-share-b@example.com");
+    for (const [side, email, sub] of [[a, "r17-share-a@example.com", "sub_r17_sa"], [b, "r17-share-b@example.com", "sub_r17_sb"]]) {
+      const customData = await redeemedCheckout(side.token);
+      expect((await sendPaddle(at(0, `evt_${sub}`, "subscription.created", {
+        id: sub, status: "active", customer_id: "ctm_r17_shared", customer: { email }, custom_data: customData,
+      }))).status).toBe(200);
+    }
+    // Both canceled at Paddle, so A may leave.
+    now += DAY + 1;
+    paddleSays("sub_r17_sa", "canceled", null, "ctm_r17_shared");
+    paddleSays("sub_r17_sb", "canceled", null, "ctm_r17_shared");
+    expect((await call("/account", { method: "DELETE" }, a.token)).status).toBe(200);
+    expect(count("accounts WHERE id = ?", a.accountId)).toBe(0);
+    expect(env.DB.prepare("SELECT account_id, customer_id, account_deleted_at FROM account_paddle_customers WHERE account_id = ?")
+      .bind(a.accountId).all().results).toEqual([{ account_id: a.accountId, customer_id: "ctm_r17_shared", account_deleted_at: now }]);
+    // The portal would show A's billing history: still closed for B.
+    const portals = [];
+    const client = { ...trackingPaddle(), async createPortal(customerId) { portals.push(customerId); return "https://example.invalid/portal"; } };
+    const portal = await call("/billing/portal", {}, b.token, { paddleClient: client });
+    expect(portal.status).toBe(409);
+    expect(portals).toEqual([]);
+    // B's events still resolve to B alone (the deleted account is not an owner).
+    expect((await sendPaddle(at(1, "evt_r17_sb2", "subscription.updated", {
+      id: "sub_r17_sb", status: "canceled", customer_id: "ctm_r17_shared", customer: { email: "r17-share-b@example.com" },
+    }))).status).toBe(200);
+  });
+
+  it("codex review 14 case 2: Paddle moved the subscription to a new customer id before any webhook; the GET by id still refuses the deletion", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const email = "r17-moved@example.com";
+    const { token, accountId } = await login(email);
+    const customData = await redeemedCheckout(token);
+    expect((await paddleSubscriptionCreated(email, "sub_r17_moved", "evt_r17_moved", {}, customData)).status).toBe(200);
+    const item = await uploaded(token);
+    // At Paddle the subscription now sits under ctm_r17_new; the old customer id lists nothing.
+    paddle.subscriptionsByCustomer.set("ctm_sub_r17_moved", []);
+    paddleSays("sub_r17_moved", "active", null, "ctm_r17_new");
+    now += DAY + 1;
+    const client = trackingPaddle();
+    const refused = await call("/account", { method: "DELETE" }, token, { paddleClient: client });
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).error).toBe("subscription_active");
+    expect(client.gets).toContain("sub_r17_moved");
+    expect(count("accounts WHERE id = ?", accountId)).toBe(1);
+    expect(r2.objects.has(`u/${accountId}/${item.id}/original`)).toBe(true);
+    // A failed GET is not a clear answer.
+    const down = trackingPaddle({ byId: async () => { throw new Error("paddle down"); } });
+    const unavailable = await call("/account", { method: "DELETE" }, token, { paddleClient: down });
+    expect(unavailable.status).toBe(503);
+    expect(r2.objects.has(`u/${accountId}/${item.id}/original`)).toBe(true);
+    // Canceled at Paddle: the deletion goes through.
+    paddleSays("sub_r17_moved", "canceled", null, "ctm_r17_new");
+    expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
+    expect(r2.objects.has(`u/${accountId}/${item.id}/original`)).toBe(false);
+  });
+
+  it("codex review 14 case 3: yearly active, monthly canceled without a billing period: still a member, the cron keeps the original", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const email = "r17-two@example.com";
+    const { token, accountId } = await login(email);
+    const yearlyEnds = new Date((now + 365 * DAY) * 1000).toISOString();
+    const yearly = await redeemedCheckout(token);
+    expect((await sendPaddle(at(0, "evt_r17_y", "subscription.created", {
+      id: "sub_r17_y", status: "active", customer_id: "ctm_r17_two", customer: { email }, custom_data: yearly,
+      items: [{ price: { id: "pri_test_yearly" } }], current_billing_period: { ends_at: yearlyEnds },
+    }))).status).toBe(200);
+    const monthly = await redeemedCheckout(token);
+    expect((await sendPaddle(at(1, "evt_r17_m", "subscription.created", {
+      id: "sub_r17_m", status: "active", customer_id: "ctm_r17_two", customer: { email }, custom_data: monthly,
+    }))).status).toBe(200);
+    const item = await uploaded(token);
+    now += 60;
+    expect((await sendPaddle(at(0, "evt_r17_m_cancel", "subscription.canceled", {
+      id: "sub_r17_m", status: "canceled", customer_id: "ctm_r17_two", canceled_at: new Date(now * 1000).toISOString(),
+      current_billing_period: null,
+    }))).status).toBe(200);
+    expect(env.DB.prepare("SELECT status FROM subscriptions WHERE id = 'sub_r17_m'").first().status).toBe("canceled");
+    expect(accountRow(accountId)).toEqual({ plan: "member", member_until: yearlyEnds });
+    expect(env.DB.prepare("SELECT plan, member_until FROM entitlements WHERE account_id = ? AND platform = 'desktop'").bind(accountId).first())
+      .toEqual({ plan: "member", member_until: yearlyEnds });
+    const me = await (await call("/me", {}, token)).json();
+    expect(me.plan).toBe("member");
+
+    // Day 31: the cron sees the yearly subscription and deletes nothing.
+    await runScheduled(env, now + 31 * DAY);
+    expect(r2.objects.has(`u/${accountId}/${item.id}/original`)).toBe(true);
+    expect(cloudRow(accountId)?.notice_grace_ends_at ?? null).toBeNull();
+    // Even if the account row were cut short, the cron recomputes from the subscription rows.
+    env.DB.prepare("UPDATE accounts SET plan = 'free', member_until = ? WHERE id = ?")
+      .bind(new Date(now * 1000).toISOString(), accountId).run();
+    await runScheduled(env, now + 62 * DAY);
+    expect(r2.objects.has(`u/${accountId}/${item.id}/original`)).toBe(true);
+    expect(cloudRow(accountId)?.notice_grace_ends_at ?? null).toBeNull();
   });
 });

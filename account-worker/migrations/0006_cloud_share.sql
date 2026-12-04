@@ -163,13 +163,18 @@ ALTER TABLE checkout_tickets ADD COLUMN ticket_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS checkout_tickets_ticket_id ON checkout_tickets(ticket_id);
 
 -- Every Paddle customer id a webhook has tied to an account. Rows are only
--- added (INSERT OR IGNORE), never changed; they go with the account. Account
+-- added (INSERT OR IGNORE); deleting the account only marks them. Account
 -- deletion asks Paddle about each of them; the billing portal opens only for a
 -- customer id listed under one account alone.
+-- Rows outlive their account: deleting the account sets account_deleted_at
+-- and keeps account_id and customer_id (nothing else, no email), so a
+-- customer id once shared keeps every portal closed after one side leaves.
+-- No foreign key, for the same reason.
 CREATE TABLE IF NOT EXISTS account_paddle_customers (
-  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL,
   customer_id TEXT NOT NULL,
   first_seen_at INTEGER NOT NULL,
+  account_deleted_at INTEGER,
   PRIMARY KEY (account_id, customer_id)
 );
 CREATE INDEX IF NOT EXISTS account_paddle_customers_customer ON account_paddle_customers(customer_id);

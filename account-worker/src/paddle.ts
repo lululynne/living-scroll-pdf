@@ -23,6 +23,8 @@ export interface PaddleClient {
   getCustomerEmail(customerId: string): Promise<string | null>;
   /** Every subscription matching the filter in a status that can still bill. Throws when Paddle cannot answer. */
   listSubscriptions(filter: PaddleSubscriptionFilter): Promise<PaddleSubscriptionState[]>;
+  /** One subscription as Paddle reports it now, in any status. Throws when Paddle cannot answer (any non-2xx included). */
+  getSubscription(subscriptionId: string): Promise<PaddleSubscriptionState>;
 }
 
 /** True when Paddle may still charge for this subscription: a billing status without a scheduled cancel. */
@@ -97,6 +99,15 @@ export class FetchPaddleClient implements PaddleClient {
     return found;
   }
 
+  async getSubscription(subscriptionId: string): Promise<PaddleSubscriptionState> {
+    const response = await this.request(`/subscriptions/${encodeURIComponent(subscriptionId)}`, { method: "GET" });
+    const record = asRecord(response.data);
+    const id = stringValue(record.id);
+    const status = stringValue(record.status);
+    if (id !== subscriptionId || !status) throw new Error("paddle subscription response malformed");
+    return { id, status, scheduledChange: stringValue(asRecord(record.scheduled_change).action) || null };
+  }
+
   private async request(path: string, init: RequestInit): Promise<Record<string, unknown>> {
     if (!this.apiKey) throw new Error("PADDLE_API_KEY is not configured");
     let response: Response;
@@ -135,6 +146,15 @@ export class FakePaddleClient implements PaddleClient {
       ? filter.customerIds.flatMap((id) => this.subscriptionsByCustomer.get(id) ?? [])
       : filter.subscriptionIds.flatMap((id) => this.subscriptionsById.get(id) ?? []);
     return found.filter((subscription) => PADDLE_BILLING_STATUSES.includes(subscription.status));
+  }
+
+  readonly getCalls: string[] = [];
+
+  /** The stand-in reports a subscription id it was never told about as canceled. */
+  async getSubscription(subscriptionId: string): Promise<PaddleSubscriptionState> {
+    this.getCalls.push(subscriptionId);
+    if (this.listFailure) throw this.listFailure;
+    return this.subscriptionsById.get(subscriptionId) ?? { id: subscriptionId, status: "canceled", scheduledChange: null };
   }
 
   async createPortal(customerId: string): Promise<string> {
