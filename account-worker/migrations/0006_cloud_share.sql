@@ -1,7 +1,7 @@
 -- Member cloud space and private share links.
 -- Objects live in R2 (binding SCROLL_CLOUD) under u/<account_id>/<item_id>/<original|thumb>.
--- This migration adds tables and one column to deleted_paddle_subscriptions
--- (cancel_confirmed_at, see the end of the file). Nothing is dropped. It holds the final structure of the cloud space
+-- This migration adds tables, one column to deleted_paddle_subscriptions
+-- (cancel_confirmed_at) and one to subscriptions (attribution), see the end of the file. Nothing is dropped. It holds the final structure of the cloud space
 -- (an earlier 0007 was folded in before any environment applied either file).
 -- All *_at columns are unix seconds, like the rest of this schema.
 
@@ -118,8 +118,9 @@ CREATE TABLE IF NOT EXISTS share_locks (
 ALTER TABLE deleted_paddle_subscriptions ADD COLUMN cancel_confirmed_at INTEGER;
 
 -- Paddle subscriptions of this product that no account could be tied to by
--- hard evidence (subscription row, tombstone, checkout naming a deleted
--- account) and that only customer id or email guesses would call orphans.
+-- hard evidence (a subscription row with hard attribution, a tombstone, a
+-- redeemed ticket): customer id or email guesses, or custom_data alone.
+-- Account deletion also moves its inferred subscription rows here.
 -- They are never canceled automatically: the webhook answers 200 and a person
 -- checks each row, then refunds or binds it. A later event for the same
 -- subscription that resolves to an account removes the row.
@@ -133,3 +134,11 @@ CREATE TABLE IF NOT EXISTS paddle_unattributed (
   last_seen_at INTEGER NOT NULL,
   event_id TEXT NOT NULL
 );
+
+-- How the account of a Paddle subscription row was established.
+-- hard: the subscription itself (its row), a redeemed checkout ticket, or an
+-- Apple transaction. inferred: only a customer id or email match.
+-- Account deletion cancels only hard rows; inferred rows go to
+-- paddle_unattributed for a person to check.
+ALTER TABLE subscriptions ADD COLUMN attribution TEXT NOT NULL DEFAULT 'hard'
+  CHECK (attribution IN ('hard', 'inferred'));

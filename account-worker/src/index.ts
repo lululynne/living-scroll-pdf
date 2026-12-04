@@ -117,6 +117,7 @@ type SubscriptionRow = {
   current_period_ends_at: string | null;
   occurred_at: number;
   event_id: string | null;
+  attribution: "hard" | "inferred";
 };
 
 type SessionContext = {
@@ -746,8 +747,7 @@ async function applyPaddleMembership(
   const priceId = firstPriceId(data);
   const subscriptionId = stringValue(data.subscription_id) || stringValue(data.id) || `transaction:${stringValue(data.id)}`;
   // Cancels come first, from what ties the subscription to a deleted account:
-  // its tombstone, then the account the checkout named. Email fallback and the
-  // price check only follow, so neither can hand an old subscription to a new
+  // its tombstone. Email fallback and the price check only follow, so neither can hand an old subscription to a new
   // account registered with the same email.
   const deleted = await env.DB.prepare(
     "SELECT account_id, cancel_confirmed_at FROM deleted_paddle_subscriptions WHERE subscription_id = ?",
@@ -763,21 +763,24 @@ async function applyPaddleMembership(
     await logWebhook(env.DB, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now);
     return true;
   }
-  const claimed = customAccountId(data);
-  if (claimed && !(await accountById(env.DB, claimed))) {
-    // The checkout named an account that no longer exists: it was deleted
-    // (account ids exist only from sign-in on, and a checkout needs a session).
-    return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, claimed, now);
-  }
   const plan = planForPrice(env, priceId);
   if (!plan) {
     await logWebhook(env.DB, eventID, "unknown_price", JSON.stringify({ eventType, priceId }), now);
     return true;
   }
   const existingSubscription = await env.DB.prepare(
-    `SELECT id, account_id, paddle_customer_id, status, current_period_ends_at, occurred_at, event_id
+    `SELECT id, account_id, paddle_customer_id, status, current_period_ends_at, occurred_at, event_id, attribution
        FROM subscriptions WHERE id = ? AND source = 'paddle'`,
   ).bind(subscriptionId).first<SubscriptionRow>();
+  const claimed = customAccountId(data);
+  if (claimed && !existingSubscription && !(await accountById(env.DB, claimed))) {
+    // custom_data names an account that does not exist. custom_data comes from
+    // the browser and the deleted account's tickets are gone, so this proves
+    // nothing: never canceled, never handed to another account by email; it
+    // waits for a person.
+    return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerIdOf(data), emailOf(data), priceId, now,
+                              "claimed_account_missing");
+  }
   const customerId = customerIdOf(data);
   let email = emailOf(data);
   if (!email && customerId) {
@@ -826,12 +829,15 @@ async function applyPaddleMembership(
   const customerOwners = customerId ? await customerAccountIds(env.DB, customerId) : [];
   const customerFree = !!customerId && customerOwners.every((id) => id === account.id);
   const recordedCustomer = customerFree ? customerId : null;
+  // Hard: a redeemed ticket names this account, or the subscription row was
+  // itself established that way. custom_data alone, a customer id or an email
+  // only infer the owner.
+  const hard = verifiedCustomAccountId === account.id
+    || (owner.kind === "account" && owner.via === "subscription" && existingSubscription?.attribution === "hard");
   if (await accountDeleting(env.DB, account.id)) {
-    // Canceled only when the subscription itself is proven to be this
-    // account's: its subscription row, a redeemed ticket, or a checkout naming
-    // it. Tied by customer id or email alone, it is recorded for a person.
-    const proven = owner.kind === "account" && (owner.via === "subscription" || owner.via === "ticket" || claimed === account.id);
-    if (!proven) {
+    // Canceled only when the subscription is proven to be this account's
+    // (hard). Inferred, it is recorded for a person.
+    if (!hard) {
       return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "deleting_account_guess");
     }
     return cancelForDeletingAccount(env, services, eventID, eventType, data, account, subscriptionId, priceId, recordedCustomer,
@@ -855,6 +861,38 @@ async function applyPaddleMembership(
     ? recordedCustomer
     : null;
   const statusUpdate = isTransactionEvent ? "status = subscriptions.status" : "status = excluded.status";
+  // An inferred row is written only while the account is not deleting, in the
+  // same statement: a deletion marked after the check above then finds no row
+  // to cancel, and this event waits for a person instead.
+  const subscriptionWrite = await env.DB.prepare(
+    `INSERT INTO subscriptions
+      (id, account_id, source, original_transaction_id, paddle_customer_id, price_id, status,
+       current_period_ends_at, occurred_at, updated_at, event_id, attribution)
+     SELECT ?1, ?2, 'paddle', NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11
+      WHERE ?11 = 'hard' OR NOT ${accountDeletingSql("?2")}
+     ON CONFLICT(id) DO UPDATE SET
+       account_id = excluded.account_id,
+       paddle_customer_id = COALESCE(?10, subscriptions.paddle_customer_id),
+       price_id = excluded.price_id,
+       ${statusUpdate},
+       current_period_ends_at = excluded.current_period_ends_at,
+       occurred_at = excluded.occurred_at,
+       updated_at = excluded.updated_at,
+       event_id = excluded.event_id,
+       attribution = CASE WHEN subscriptions.attribution = 'hard' THEN 'hard' ELSE excluded.attribution END
+     WHERE excluded.occurred_at > subscriptions.occurred_at
+        OR (excluded.occurred_at = subscriptions.occurred_at
+            AND excluded.event_id > COALESCE(subscriptions.event_id, ''))`,
+  ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID, recordedCustomer,
+    hard ? "hard" : "inferred").run();
+  if (!hard && (subscriptionWrite.meta.changes ?? 0) === 0 && (await accountDeleting(env.DB, account.id))) {
+    return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "deleting_account_guess");
+  }
+  if (hard && existingSubscription && existingSubscription.attribution !== "hard") {
+    // An older event can lose the ordering above; the proof still holds.
+    await env.DB.prepare("UPDATE subscriptions SET attribution = 'hard' WHERE id = ? AND account_id = ?")
+      .bind(subscriptionId, account.id).run();
+  }
   const accountUpdate = await env.DB.prepare(
     `UPDATE accounts
         SET plan = ?, member_until = ?, membership_verified_at = ?, membership_event_at = ?, membership_event_id = ?,
@@ -865,24 +903,6 @@ async function applyPaddleMembership(
       )`,
   ).bind(member ? "member" : "free", effectiveEndsAt, now, occurred, eventID, accountCustomer, now,
     account.id, occurred, occurred, eventID).run();
-  await env.DB.prepare(
-    `INSERT INTO subscriptions
-      (id, account_id, source, original_transaction_id, paddle_customer_id, price_id, status,
-       current_period_ends_at, occurred_at, updated_at, event_id)
-     VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       account_id = excluded.account_id,
-       paddle_customer_id = COALESCE(?, subscriptions.paddle_customer_id),
-       price_id = excluded.price_id,
-       ${statusUpdate},
-       current_period_ends_at = excluded.current_period_ends_at,
-       occurred_at = excluded.occurred_at,
-       updated_at = excluded.updated_at,
-       event_id = excluded.event_id
-     WHERE excluded.occurred_at > subscriptions.occurred_at
-        OR (excluded.occurred_at = subscriptions.occurred_at
-            AND excluded.event_id > COALESCE(subscriptions.event_id, ''))`,
-  ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID, recordedCustomer).run();
   await clearUnattributed(env.DB, subscriptionId);
   await env.DB.prepare(
     `INSERT INTO entitlements (
@@ -936,13 +956,14 @@ async function cancelForDeletingAccount(
   await env.DB.prepare(
     `INSERT INTO subscriptions
       (id, account_id, source, original_transaction_id, paddle_customer_id, price_id, status,
-       current_period_ends_at, occurred_at, updated_at, event_id)
-     VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?)
+       current_period_ends_at, occurred_at, updated_at, event_id, attribution)
+     VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?, 'hard')
      ON CONFLICT(id) DO UPDATE SET
        account_id = excluded.account_id,
        paddle_customer_id = COALESCE(?, subscriptions.paddle_customer_id),
        current_period_ends_at = excluded.current_period_ends_at,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at,
+       attribution = 'hard'`,
   ).bind(subscriptionId, account.id, customerId ?? (eventCustomerMissing(data) ? account.paddle_customer_id : null),
     priceId, status, endsAt, occurred, now, eventID, customerId).run();
   await clearUnattributed(env.DB, subscriptionId);
@@ -1120,9 +1141,9 @@ async function accountEmailTaken(db: D1Database, email: string): Promise<boolean
 
 /**
  * A Paddle event for a subscription no existing account can take: its account
- * was deleted (unconfirmed tombstone, a checkout naming an account that is
- * gone, or a confirmed tombstone whose cancel Paddle undid). Guesses from a
- * customer id or email never land here (recordUnattributed). Paddle is asked to cancel; only
+ * was deleted (unconfirmed tombstone, or a confirmed tombstone whose cancel
+ * Paddle undid). custom_data alone and guesses from a customer id or email
+ * never land here (recordUnattributed). Paddle is asked to cancel; only
  * its answer writes cancel_confirmed_at. A failed cancel answers 503 so Paddle
  * retries; an unconfirmed tombstone is also retried by the cron.
  */
@@ -1193,7 +1214,7 @@ async function cancelOpenPaddleSubscriptions(
 ): Promise<string[]> {
   const rows = (await db.prepare(
     `SELECT id, status FROM subscriptions
-      WHERE account_id = ? AND source = 'paddle'
+      WHERE account_id = ? AND source = 'paddle' AND attribution = 'hard'
         AND id NOT IN (SELECT subscription_id FROM deleted_paddle_subscriptions WHERE cancel_confirmed_at IS NOT NULL)`,
   ).bind(accountId).all<{ id: string; status: string }>()).results;
   const confirmed: string[] = [];
@@ -1324,9 +1345,22 @@ async function finishAccountDeletion(
   const tombstones = [db.prepare(
     `INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at)
      SELECT id, account_id, ?2, ?3, CASE WHEN status = 'canceled' THEN ?3 ELSE NULL END
-       FROM subscriptions WHERE account_id = ?1 AND source = 'paddle'
+       FROM subscriptions WHERE account_id = ?1 AND source = 'paddle' AND attribution = 'hard'
      ${TOMBSTONE_CONFLICT}`,
-  ).bind(accountId, email ?? "", now)];
+  ).bind(accountId, email ?? "", now),
+    // Inferred rows are never canceled: they wait for a person, with the
+    // customer id and price they carried. The deletion is not held up.
+    db.prepare(
+      `INSERT INTO paddle_unattributed
+         (subscription_id, customer_id, email, price_id, status, first_seen_at, last_seen_at, event_id)
+       SELECT id, paddle_customer_id, NULL, price_id, status, ?2, ?2, COALESCE(event_id, 'account_deletion')
+         FROM subscriptions WHERE account_id = ?1 AND source = 'paddle' AND attribution = 'inferred'
+       ON CONFLICT(subscription_id) DO UPDATE SET
+         customer_id = COALESCE(excluded.customer_id, paddle_unattributed.customer_id),
+         price_id = COALESCE(excluded.price_id, paddle_unattributed.price_id),
+         status = COALESCE(excluded.status, paddle_unattributed.status),
+         last_seen_at = excluded.last_seen_at`,
+    ).bind(accountId, now)];
   const appleSubscriptionActive = iosRows.some((row) => row.plan === "member" && (untilSeconds(row.member_until) ?? 0) > now);
   const appleTombstones = iosRows.flatMap((row) => row.original_transaction_id ? [db.prepare(
     `INSERT OR REPLACE INTO deleted_apple_transactions (original_transaction_id, account_id, email, deleted_at)
@@ -1384,6 +1418,7 @@ async function cancelUnconfirmedTombstones(
     await db.prepare(
       "UPDATE deleted_paddle_subscriptions SET cancel_confirmed_at = ? WHERE subscription_id = ? AND cancel_confirmed_at IS NULL",
     ).bind(now, subscriptionId).run();
+    await db.prepare("DELETE FROM paddle_unattributed WHERE subscription_id = ?").bind(subscriptionId).run();
     confirmed += 1;
   }
   return { confirmed, failed };

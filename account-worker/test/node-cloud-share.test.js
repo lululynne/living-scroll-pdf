@@ -1603,7 +1603,8 @@ describe("revision 4: billing while the account is deleting", () => {
   });
 
   it("cancels a new subscription a Paddle webhook links to a deleting account, and writes a tombstone", async () => {
-    const { accountId } = await login("deleting-webhook@example.com");
+    const { token, accountId } = await login("deleting-webhook@example.com");
+    await redeemedCheckout(token);
     markDeleting(accountId);
     const client = trackingPaddle();
     const response = await paddleSubscriptionCreated("deleting-webhook@example.com", "sub_late", "evt_late", { paddleClient: client }, { account_id: accountId });
@@ -1617,7 +1618,8 @@ describe("revision 4: billing while the account is deleting", () => {
   });
 
   it("answers 503 when that cancel fails, keeps the subscription row, and the next attempt cancels it", async () => {
-    const { accountId } = await login("deleting-webhook-fail@example.com");
+    const { token, accountId } = await login("deleting-webhook-fail@example.com");
+    await redeemedCheckout(token);
     markDeleting(accountId);
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const down = trackingPaddle({ fail: () => true });
@@ -1987,6 +1989,7 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
     const email = "r5-during-down@example.com";
     const { token, accountId } = await member(email);
     await uploaded(token);
+    await redeemedCheckout(token);
     const payload = paddleEventPayload("evt_r5_down", "subscription.created", {
       id: "sub_r5_down", status: "active", customer_id: "ctm_r5_down", customer: { email }, custom_data: { account_id: accountId },
     });
@@ -2012,6 +2015,7 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
   it("a webhook landing after the last cancel check: deletion answers 200, the next cron cancels it and confirms", async () => {
     const email = "r5-gap@example.com";
     const { token, accountId } = await member(email);
+    await redeemedCheckout(token);
     const payload = paddleEventPayload("evt_r5_gap", "subscription.created", {
       id: "sub_r5_gap", status: "active", customer_id: "ctm_r5_gap", customer: { email }, custom_data: { account_id: accountId },
     });
@@ -2054,7 +2058,7 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
     expect(after.canceled).toEqual([]);
   });
 
-  it("first webhook after the deletion finished: account and ticket gone, it cancels (503 while Paddle fails), then skips", async () => {
+  it("first webhook after the deletion finished: account and ticket gone, custom_data alone cancels nothing, waits for a person (revision 12)", async () => {
     const email = "r5-after@example.com";
     const { token, accountId } = await login(email);
     await redeemedCheckout(token);
@@ -2068,14 +2072,14 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
       customer: { email }, custom_data: { account_id: accountId },
       billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
     });
-    const down = trackingPaddle({ fail: () => true });
-    expect((await sendPaddle(transaction, { paddleClient: down })).status).toBe(503);
-    expect(tombstone("sub_r5_after")).toEqual({ account_id: accountId, cancel_confirmed_at: null });
     const up = trackingPaddle();
     expect((await sendPaddle(transaction, { paddleClient: up })).status).toBe(200);
-    expect(up.canceled).toEqual(["sub_r5_after"]);
-    expect(tombstone("sub_r5_after")).toEqual({ account_id: accountId, cancel_confirmed_at: now });
+    expect(up.canceled).toEqual([]);
+    expect(tombstone("sub_r5_after")).toBeNull();
+    expect(unattributed("sub_r5_after").customer_id).toBe("ctm_r5_after");
     expect(count("accounts WHERE email = ?", email)).toBe(0);
+    expect((await runScheduled(env, now + 60, { paddleClient: up })).cancels_confirmed).toBe(0);
+    expect(up.canceled).toEqual([]);
 
     const later = trackingPaddle();
     const updated = paddleEventPayload("evt_r5_after_upd", "subscription.updated", {
@@ -2086,6 +2090,8 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
   });
 
   it("an event reporting canceled is confirmed through Paddle's own answer, not the payload", async () => {
+    env.DB.prepare("INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at) VALUES ('sub_r5_canceled', 'gone-account', '', ?, NULL)")
+      .bind(now).run();
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const down = trackingPaddle({ fail: () => true });
     const canceled = paddleEventPayload("evt_r5_canceled", "subscription.canceled", {
@@ -2103,6 +2109,7 @@ describe("revision 5: subscriptions no account can take are canceled", () => {
     // The deletion batch's tombstone for a subscription the webhook confirmed keeps the confirmation.
     const email = "r5-keep@example.com";
     const { token, accountId } = await member(email);
+    await redeemedCheckout(token);
     markDeleting(accountId);
     const client = trackingPaddle();
     expect((await paddleSubscriptionCreated(email, "sub_r5_keep", "evt_r5_keep", { paddleClient: client }, { account_id: accountId })).status).toBe(200);
@@ -2406,7 +2413,7 @@ describe("revision 5b: Paddle has no such subscription", () => {
 });
 
 describe("revision 7: cancels decided before email fallback and price", () => {
-  it("same email signs up again: an event naming the old account cancels and grants the new account nothing", async () => {
+  it("same email signs up again: an event naming the old account cancels nothing, waits for a person and grants the new account nothing (revision 12)", async () => {
     const email = "r7-again@example.com";
     const old = await login(email);
     await redeemedCheckout(old.token);
@@ -2418,12 +2425,11 @@ describe("revision 7: cancels decided before email fallback and price", () => {
     const payload = paddleEventPayload("evt_r7_again", "subscription.created", {
       id: "sub_r7_again", status: "active", customer_id: "ctm_r7_again", customer: { email }, custom_data: { account_id: old.accountId },
     });
-    const down = trackingPaddle({ fail: () => true });
-    expect((await sendPaddle(payload, { paddleClient: down })).status).toBe(503);
     const up = trackingPaddle();
     expect((await sendPaddle(payload, { paddleClient: up })).status).toBe(200);
-    expect(up.canceled).toEqual(["sub_r7_again"]);
-    expect(tombstone("sub_r7_again")).toEqual({ account_id: old.accountId, cancel_confirmed_at: now });
+    expect(up.canceled).toEqual([]);
+    expect(tombstone("sub_r7_again")).toBeNull();
+    expect(unattributed("sub_r7_again").customer_id).toBe("ctm_r7_again");
     const account = env.DB.prepare("SELECT plan, member_until FROM accounts WHERE id = ?").bind(fresh.accountId).first();
     expect(account.plan).not.toBe("member");
     expect(count("entitlements WHERE account_id = ? AND plan = 'member'", fresh.accountId)).toBe(0);
@@ -2469,7 +2475,11 @@ describe("revision 7: cancels decided before email fallback and price", () => {
     expect(env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(accountId).first().plan).toBe("member");
   });
 
-  it("an orphan subscription.trialing is canceled, and so is one whose price is not on sale", async () => {
+  it("a tombstoned subscription.trialing is canceled, and so is one whose price is not on sale", async () => {
+    for (const id of ["sub_r7_trial", "sub_r7_oldprice"]) {
+      env.DB.prepare("INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at) VALUES (?, 'gone-r7', '', ?, NULL)")
+        .bind(id, now).run();
+    }
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const trialing = paddleEventPayload("evt_r7_trial", "subscription.trialing", {
       id: "sub_r7_trial", status: "trialing", customer_id: "ctm_r7_trial", custom_data: { account_id: "gone-r7" },
@@ -2542,7 +2552,8 @@ describe("revision 7: only Paddle's own answer confirms a cancel", () => {
 
   it("a deleting account's event carrying scheduled_change still asks Paddle to cancel", async () => {
     const email = "r7-deleting-sched@example.com";
-    const { accountId } = await login(email);
+    const { token, accountId } = await login(email);
+    await redeemedCheckout(token);
     markDeleting(accountId);
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const payload = paddleEventPayload("evt_r7_dsched", "subscription.updated", {
@@ -2706,7 +2717,7 @@ describe("revision 7: an upload that stops early keeps its key for the reclaim",
 });
 
 describe("revision 8: deleted-account cancels reach the cron; a bound customer id is never an orphan", () => {
-  it("redeem, delete, same email signs up again, old account's event: first cancel fails (503), the cron cancels and confirms", async () => {
+  it("redeem, delete, same email signs up again, old account's event: no ticket left, nothing canceled, waits for a person (revision 12)", async () => {
     const email = "r8-again@example.com";
     const old = await login(email);
     await redeemedCheckout(old.token);
@@ -2721,15 +2732,12 @@ describe("revision 8: deleted-account cancels reach the cron; a bound customer i
       customer: { email }, custom_data: { account_id: old.accountId },
       billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
     });
-    const down = trackingPaddle({ fail: () => true });
-    expect((await sendPaddle(payload, { paddleClient: down })).status).toBe(503);
-    expect(tombstone("sub_r8_again")).toEqual({ account_id: old.accountId, cancel_confirmed_at: null });
-
-    // Paddle stops resending; the cron cancels it once Paddle is back.
-    const cron = trackingPaddle();
-    expect((await runScheduled(env, now + 60, { paddleClient: cron })).cancels_confirmed).toBe(1);
-    expect(cron.canceled).toEqual(["sub_r8_again"]);
-    expect(tombstone("sub_r8_again")).toEqual({ account_id: old.accountId, cancel_confirmed_at: now + 60 });
+    const client = trackingPaddle();
+    expect((await sendPaddle(payload, { paddleClient: client })).status).toBe(200);
+    expect(tombstone("sub_r8_again")).toBeNull();
+    expect(unattributed("sub_r8_again").customer_id).toBe("ctm_r8_again");
+    expect((await runScheduled(env, now + 60, { paddleClient: client })).cancels_confirmed).toBe(0);
+    expect(client.canceled).toEqual([]);
     expect(count("entitlements WHERE account_id = ? AND plan = 'member'", fresh.accountId)).toBe(0);
     expect(count("subscriptions WHERE id = 'sub_r8_again'")).toBe(0);
   });
@@ -2739,7 +2747,9 @@ describe("revision 8: deleted-account cancels reach the cron; a bound customer i
     const payload = paddleEventPayload("evt_r8_txn_only", "transaction.completed", {
       id: "txn_r8_only", status: "completed", customer_id: "ctm_r8_only", custom_data: { account_id: "gone-r8" },
     });
-    expect((await sendPaddle(payload, { paddleClient: trackingPaddle({ fail: () => true }) })).status).toBe(503);
+    const client = trackingPaddle();
+    expect((await sendPaddle(payload, { paddleClient: client })).status).toBe(200);
+    expect(client.canceled).toEqual([]);
     expect(tombstone("txn_r8_only")).toBeNull();
   });
 
@@ -2844,7 +2854,8 @@ describe("revision 10: a renewal keeps the subscription's customer id", () => {
     const a = await login("r10-a@example.com");
     expect((await paddleSubscriptionCreated("r10-a@example.com", "sub_r10_a", "evt_r10_a")).status).toBe(200);
     const b = await login("r10-b@example.com");
-    expect((await paddleSubscriptionCreated("r10-b@example.com", "sub_r10_b", "evt_r10_b")).status).toBe(200);
+    await redeemedCheckout(b.token);
+    expect((await paddleSubscriptionCreated("r10-b@example.com", "sub_r10_b", "evt_r10_b", {}, { account_id: b.accountId })).status).toBe(200);
     // Historical double binding: the shared id sits on A's subscription row and on B's account.
     env.DB.prepare("UPDATE accounts SET paddle_customer_id = NULL WHERE id = ?").bind(a.accountId).run();
     env.DB.prepare("UPDATE accounts SET paddle_customer_id = 'ctm_sub_r10_a' WHERE id = ?").bind(b.accountId).run();
@@ -2925,7 +2936,8 @@ describe("revision 11: only the subscription id proves an orphan; guesses wait f
   it("deletion interrupted, the deleting subscription moves customer: another payer's yearly under the old id is not sent to the deleting account", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const d = await login("r11-d@example.com");
-    expect((await paddleSubscriptionCreated("r11-d@example.com", "sub_r11_d", "evt_r11_d")).status).toBe(200);
+    await redeemedCheckout(d.token);
+    expect((await paddleSubscriptionCreated("r11-d@example.com", "sub_r11_d", "evt_r11_d", {}, { account_id: d.accountId })).status).toBe(200);
     markDeleting(d.accountId);
     const client = trackingPaddle();
     const moved = paddleEventPayload("evt_r11_d_moved", "subscription.updated", {
@@ -2992,5 +3004,112 @@ describe("revision 11: only the subscription id proves an orphan; guesses wait f
     expect(client.canceled).toEqual([]);
     expect(unattributed("sub_r11_wait")).toBeNull();
     expect(env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(accountId).first().plan).toBe("member");
+  });
+});
+
+describe("revision 12: deletion cancels only subscriptions with hard attribution", () => {
+  const yearlyEnds = () => new Date((now + 365 * DAY) * 1000).toISOString();
+  const attribution = (id) => env.DB.prepare("SELECT attribution FROM subscriptions WHERE id = ?").bind(id).first()?.attribution;
+
+  function yearlyFor(eventId, subscriptionId, customerId, email) {
+    return paddleEventPayload(eventId, "transaction.completed", {
+      id: `txn_${subscriptionId}`, subscription_id: subscriptionId, status: "completed", customer_id: customerId,
+      customer: { email }, items: [{ price: { id: "pri_test_yearly" } }], current_billing_period: { ends_at: yearlyEnds() },
+    });
+  }
+
+  it("the webhook reads the old state, the deletion mark lands before its write: no row, no cancel, waits for a person (codex review 9, case 1)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await login("r12-race@example.com");
+    await redeemedCheckout(a.token);
+    expect((await paddleSubscriptionCreated("r12-race@example.com", "sub_r12_a", "evt_r12_a", {}, { account_id: a.accountId })).status).toBe(200);
+    expect(attribution("sub_r12_a")).toBe("hard");
+
+    // Another payer's yearly under A's old customer id, other email, no ticket.
+    let marked = false;
+    const hooked = hookedEnv(
+      (sql) => sql.includes("FROM cloud_accounts WHERE account_id = ? AND deleting_at IS NOT NULL"),
+      async () => { if (!marked) { marked = true; markDeleting(a.accountId); } },
+    );
+    const client = trackingPaddle();
+    const response = await sendPaddle(yearlyFor("evt_r12_race", "sub_r12_race", "ctm_sub_r12_a", "r12-payer@example.com"),
+                                      { paddleClient: client }, hooked);
+    expect(marked).toBe(true);
+    expect(response.status).toBe(200);
+    expect(count("subscriptions WHERE id = 'sub_r12_race'")).toBe(0);
+    expect(unattributed("sub_r12_race").customer_id).toBe("ctm_sub_r12_a");
+
+    const deleting = trackingPaddle();
+    expect((await call("/account", { method: "DELETE" }, a.token, { paddleClient: deleting })).status).toBe(200);
+    expect(deleting.canceled).toEqual(["sub_r12_a"]);
+    expect(client.canceled).toEqual([]);
+    expect(tombstone("sub_r12_race")).toBeNull();
+    expect(unattributed("sub_r12_race")).not.toBeNull();
+  });
+
+  it("an inferred row written before the mark is not canceled by the deletion; it moves to paddle_unattributed", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await login("r12-inferred@example.com");
+    await redeemedCheckout(a.token);
+    expect((await paddleSubscriptionCreated("r12-inferred@example.com", "sub_r12_b", "evt_r12_b", {}, { account_id: a.accountId })).status).toBe(200);
+    expect((await sendPaddle(yearlyFor("evt_r12_guess", "sub_r12_guess", "ctm_sub_r12_b", "r12-payer2@example.com"),
+                             { paddleClient: trackingPaddle() })).status).toBe(200);
+    expect(attribution("sub_r12_guess")).toBe("inferred");
+
+    const deleting = trackingPaddle();
+    expect((await call("/account", { method: "DELETE" }, a.token, { paddleClient: deleting })).status).toBe(200);
+    expect(deleting.canceled).toEqual(["sub_r12_b"]);
+    expect(count("accounts WHERE id = ?", a.accountId)).toBe(0);
+    expect(tombstone("sub_r12_guess")).toBeNull();
+    expect(unattributed("sub_r12_guess")).toMatchObject({ customer_id: "ctm_sub_r12_b", price_id: "pri_test_yearly" });
+    // The cron does not cancel it either.
+    expect((await runScheduled(env, now + 60, { paddleClient: deleting })).cancels_confirmed).toBe(0);
+    expect(deleting.canceled).toEqual(["sub_r12_b"]);
+  });
+
+  it("a deleting account named only by custom_data.account_id, no redeemed ticket: no cancel, waits for a person (codex review 9, case 2)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const email = "r12-claim@example.com";
+    const { accountId } = await login(email);
+    markDeleting(accountId);
+    const client = trackingPaddle();
+    expect((await paddleSubscriptionCreated(email, "sub_r12_claim", "evt_r12_claim", { paddleClient: client }, { account_id: accountId })).status).toBe(200);
+    expect(client.canceled).toEqual([]);
+    expect(tombstone("sub_r12_claim")).toBeNull();
+    expect(count("subscriptions WHERE id = 'sub_r12_claim'")).toBe(0);
+    expect(unattributed("sub_r12_claim").customer_id).toBe("ctm_sub_r12_claim");
+  });
+
+  it("custom_data naming an account that does not exist: no cancel, no tombstone, waits for a person", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const client = trackingPaddle();
+    const payload = paddleEventPayload("evt_r12_ghost", "subscription.created", {
+      id: "sub_r12_ghost", status: "active", customer_id: "ctm_r12_ghost", custom_data: { account_id: "never-existed" },
+    });
+    expect((await sendPaddle(payload, { paddleClient: client })).status).toBe(200);
+    expect(client.canceled).toEqual([]);
+    expect(tombstone("sub_r12_ghost")).toBeNull();
+    expect(unattributed("sub_r12_ghost").customer_id).toBe("ctm_r12_ghost");
+  });
+
+  it("the cron's confirmed cancel removes the paddle_unattributed row of the same subscription", async () => {
+    env.DB.prepare("INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at) VALUES ('sub_r12_cron', 'gone-r12', '', ?, NULL)")
+      .bind(now).run();
+    env.DB.prepare(`INSERT INTO paddle_unattributed (subscription_id, customer_id, email, price_id, status, first_seen_at, last_seen_at, event_id)
+                    VALUES ('sub_r12_cron', 'ctm_r12_cron', NULL, 'pri_test_monthly', 'active', ?, ?, 'evt_r12_cron')`).bind(now, now).run();
+    const client = trackingPaddle();
+    expect((await runScheduled(env, now + 60, { paddleClient: client })).cancels_confirmed).toBe(1);
+    expect(client.canceled).toEqual(["sub_r12_cron"]);
+    expect(unattributed("sub_r12_cron")).toBeNull();
+  });
+
+  it("a ticket-verified event marks the subscription hard; an email match alone stays inferred", async () => {
+    const a = await login("r12-hard@example.com");
+    expect((await paddleSubscriptionCreated("r12-hard@example.com", "sub_r12_email", "evt_r12_email")).status).toBe(200);
+    expect(attribution("sub_r12_email")).toBe("inferred");
+    await redeemedCheckout(a.token);
+    now += 1;
+    expect((await paddleSubscriptionCreated("r12-hard@example.com", "sub_r12_email", "evt_r12_email2", {}, { account_id: a.accountId })).status).toBe(200);
+    expect(attribution("sub_r12_email")).toBe("hard");
   });
 });
