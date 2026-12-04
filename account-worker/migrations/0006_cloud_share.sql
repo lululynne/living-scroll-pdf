@@ -1,7 +1,8 @@
 -- Member cloud space and private share links.
 -- Objects live in R2 (binding SCROLL_CLOUD) under u/<account_id>/<item_id>/<original|thumb>.
--- This migration adds tables, one column to deleted_paddle_subscriptions
--- (cancel_confirmed_at) and one to subscriptions (attribution), see the end of the file. Nothing is dropped. It holds the final structure of the cloud space
+-- This migration adds tables, two columns to subscriptions (attribution,
+-- cancel_scheduled) and one to checkout_tickets (subscription_id), see the end
+-- of the file. deleted_paddle_subscriptions is left as it is, unused. Nothing is dropped. It holds the final structure of the cloud space
 -- (an earlier 0007 was folded in before any environment applied either file).
 -- All *_at columns are unix seconds, like the rest of this schema.
 
@@ -109,24 +110,14 @@ CREATE TABLE IF NOT EXISTS share_locks (
   PRIMARY KEY (slug, ip_hash)
 );
 
--- When Paddle confirmed the cancel of a tombstoned subscription (the cancel call
--- succeeded, or Paddle reported it canceled). NULL means not confirmed yet: a
--- webhook for that subscription retries the cancel instead of skipping it.
--- Tombstones written before this column stay NULL: an older deletion could
--- tombstone a subscription without canceling it (a local period already over),
--- so the cron asks Paddle to cancel each one and confirms only on success.
-ALTER TABLE deleted_paddle_subscriptions ADD COLUMN cancel_confirmed_at INTEGER;
-
--- Paddle subscriptions of this product that no account could be tied to by
--- hard evidence (a subscription row with hard attribution, a tombstone, a
--- redeemed ticket): customer id or email guesses, or custom_data alone.
--- Account deletion also moves its inferred subscription rows here.
--- They are never canceled automatically: the webhook answers 200 and a person
--- checks each row, then refunds or binds it. A later event for the same
+-- Paddle subscriptions of this product that no account could take: no
+-- account found, an account that is deleting or gone, or ownership in
+-- conflict. The server never cancels a Paddle subscription: the webhook
+-- answers 200 and a person checks each row, then refunds or binds it. A later event for the same
 -- subscription that resolves to an account removes the row, except an open
 -- hard_conflict, which only a person closes.
--- reason: why it waits (no_account, deleting_account_guess, account_deleted,
--- account_missing, hard_conflict, ...).
+-- reason: why it waits (no_account, claimed_account_missing, account_deleting,
+-- hard_conflict).
 CREATE TABLE IF NOT EXISTS paddle_unattributed (
   subscription_id TEXT PRIMARY KEY,
   customer_id TEXT,
@@ -138,21 +129,29 @@ CREATE TABLE IF NOT EXISTS paddle_unattributed (
   event_id TEXT NOT NULL,
   reason TEXT,
   -- reason = 'hard_conflict' with resolved_at NULL: two proofs name different
-  -- accounts. Until a person sets resolved_at, the subscription is never
-  -- canceled automatically and its customer id never opens the billing portal.
+  -- accounts. Until a person sets resolved_at, its customer id never opens the
+  -- billing portal and the account holding its row cannot be deleted.
   resolved_at INTEGER
 );
 
 -- How the account of a Paddle subscription row was established.
--- hard: the subscription itself (its row), a redeemed checkout ticket, or an
--- Apple transaction. inferred: only a customer id or email match.
--- Account deletion cancels only hard rows; inferred rows go to
--- paddle_unattributed for a person to check.
+-- hard: the subscription itself (its row), a redeemed checkout ticket bound to
+-- this subscription, or an Apple transaction. inferred: only a customer id or
+-- email match. Only a hard row's customer id opens the billing portal.
 -- Rows that predate this column stay inferred: nothing recorded binds them to
--- a subscription id (a checkout ticket names an account and a price, not a
--- subscription), so none is backfilled to hard. Apple rows are hard: an
+-- a subscription id, so none is backfilled to hard. Apple rows are hard: an
 -- Apple transaction proves its account.
 ALTER TABLE subscriptions ADD COLUMN attribution TEXT NOT NULL DEFAULT 'inferred'
   CHECK (attribution IN ('hard', 'inferred'));
 
 UPDATE subscriptions SET attribution = 'hard' WHERE source = 'apple';
+
+-- 1 when the newest subscription event carried scheduled_change.action =
+-- 'cancel' (canceled at period end, no renewal). Account deletion is refused
+-- while a Paddle row of the account is neither canceled nor scheduled to cancel.
+ALTER TABLE subscriptions ADD COLUMN cancel_scheduled INTEGER NOT NULL DEFAULT 0;
+
+-- The subscription the first ticket-verified event bound this ticket to. From
+-- then on the ticket is hard evidence for that subscription only. NULL: not
+-- bound yet. Old tickets stay NULL (nothing ties them to a subscription).
+ALTER TABLE checkout_tickets ADD COLUMN subscription_id TEXT;

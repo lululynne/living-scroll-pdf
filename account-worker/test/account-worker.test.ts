@@ -26,7 +26,6 @@ async function clearDatabase() {
     env.DB.prepare("DELETE FROM accounts"),
   ]);
   emailSender.messages.splice(0);
-  paddle.canceled.splice(0);
   paddle.portals.splice(0);
   paddle.customerEmails.clear();
   now = Math.floor(Date.parse("2026-11-24T16:00:00.000Z") / 1000);
@@ -316,14 +315,18 @@ describe("checkout and account deletion", () => {
     expect((await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket }) })).status).toBe(410);
   });
 
-  it("cancels an active Paddle subscription before deleting the account", async () => {
+  it("refuses deletion with 409 while a Paddle subscription bills, deletes once it is canceled (revision 15)", async () => {
     const token = await login("delete@example.com");
     const account = await env.DB.prepare("SELECT id FROM accounts WHERE email = 'delete@example.com'").first<{ id: string }>();
     await call("/auth/request-code", { method: "POST", body: JSON.stringify({ email: "delete@example.com" }) });
     await env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at, attribution) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?, 'hard')")
       .bind("sub_delete", account?.id, "ctm_delete", "pri_test_monthly", new Date((now + 86400) * 1000).toISOString(), now, now).run();
+    const refused = await call("/account", { method: "DELETE" }, token);
+    expect(refused.status).toBe(409);
+    expect((await jsonResponse(refused)).error).toBe("subscription_active");
+    expect((await env.DB.prepare("SELECT COUNT(*) AS count FROM accounts WHERE email = 'delete@example.com'").first<{ count: number }>())?.count).toBe(1);
+    await env.DB.prepare("UPDATE subscriptions SET status = 'canceled' WHERE id = 'sub_delete'").run();
     expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
-    expect(paddle.canceled).toEqual(["sub_delete"]);
     expect((await env.DB.prepare("SELECT COUNT(*) AS count FROM accounts WHERE email = 'delete@example.com'").first<{ count: number }>())?.count).toBe(0);
     expect((await env.DB.prepare("SELECT COUNT(*) AS count FROM auth_codes WHERE email = 'delete@example.com'").first<{ count: number }>())?.count).toBe(0);
     const oldSubscription = transactionEvent({ id: "sub_delete", subscription_id: "sub_delete", email: "delete@example.com", customer_id: "ctm_delete", custom_data: null });

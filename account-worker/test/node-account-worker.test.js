@@ -116,7 +116,6 @@ async function clear() {
     env.DB.prepare("DELETE FROM accounts"),
   ]);
   emailSender.messages.splice(0);
-  paddle.canceled.splice(0);
   paddle.portals.splice(0);
   paddle.customerEmails.clear();
   now = Math.floor(Date.parse("2026-11-24T16:00:00.000Z") / 1000);
@@ -364,7 +363,7 @@ describe("account, auth, quota, billing, and deletion", () => {
     ]);
   });
 
-  it("redeems checkout tickets once and cancels before deleting an account", async () => {
+  it("redeems checkout tickets once; refuses deletion while a subscription bills, deletes once it is canceled (revision 15)", async () => {
     const token = await login("checkout@example.com");
     const checkout = await body(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
     expect((await body(await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket }) }))).price_id).toBe("pri_test_monthly");
@@ -374,8 +373,18 @@ describe("account, auth, quota, billing, and deletion", () => {
     env.DB.prepare("INSERT INTO usage_daily (account_id, server_day, used) VALUES (?, ?, 1)").bind(account.id, "2026-11-25").run();
     env.DB.prepare("INSERT INTO usage_events (account_id, capture_id, server_day, marker, recorded_at) VALUES (?, ?, ?, ?, ?)").bind(account.id, "delete-capture", "2026-11-25", "marker", now).run();
     env.DB.prepare("INSERT INTO reconcile_events (account_id, capture_id, captured_at, received_at) VALUES (?, ?, ?, ?)").bind(account.id, "delete-offline", "2026-11-25T00:00:00Z", now).run();
+    const refused = await call("/account", { method: "DELETE" }, token);
+    expect(refused.status).toBe(409);
+    expect(await body(refused)).toEqual({
+      error: "subscription_active",
+      message: "请先在账单页取消订阅，再删除账户",
+      portal_url: "https://example.invalid/portal/ctm_delete",
+    });
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_accounts WHERE account_id = ? AND deleting_at IS NOT NULL").bind(account.id).first().count).toBe(0);
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM usage_daily WHERE account_id = ?").bind(account.id).first().count).toBe(1);
+    env.DB.prepare("UPDATE subscriptions SET cancel_scheduled = 1 WHERE id = 'sub_delete'").run();
     expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
-    expect(paddle.canceled).toEqual(["sub_delete"]);
+    expect(env.DB.prepare("SELECT COUNT(*) AS count FROM deleted_paddle_subscriptions").first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM sessions WHERE account_id = ?").bind(account.id).first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM usage_daily WHERE account_id = ?").bind(account.id).first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM usage_events WHERE account_id = ?").bind(account.id).first().count).toBe(0);
@@ -427,11 +436,11 @@ describe("grok review regressions", () => {
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(hijackBody) }, body: hijackBody })).status).toBe(503);
   });
 
-  it("tombstones deleted subscriptions and removes old auth codes", async () => {
+  it("deletes an account whose subscription is canceled, removes old auth codes; a later event waits for a person", async () => {
     const token = await login("deleted@example.com");
     const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'deleted@example.com'").first();
     await call("/auth/request-code", { method: "POST", body: JSON.stringify({ email: "deleted@example.com" }) });
-    env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at, attribution) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?, 'hard')")
+    env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at, attribution) VALUES (?, ?, 'paddle', ?, ?, 'canceled', ?, ?, ?, 'hard')")
       .bind("sub_deleted", account.id, "ctm_deleted", "pri_test_monthly", new Date((now + 86400) * 1000).toISOString(), now, now).run();
     expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM auth_codes WHERE email = 'deleted@example.com'").first().count).toBe(0);
@@ -439,6 +448,7 @@ describe("grok review regressions", () => {
     const oldBody = JSON.stringify(old);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(oldBody) }, body: oldBody })).status).toBe(200);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM accounts WHERE email = 'deleted@example.com'").first().count).toBe(0);
+    expect(env.DB.prepare("SELECT reason FROM paddle_unattributed WHERE subscription_id = 'sub_deleted'").first().reason).toBe("no_account");
   });
 });
 

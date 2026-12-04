@@ -687,8 +687,6 @@ export type MaintenanceResult = {
   reclaimed: number;
   /** Account deletions left in deleting for over 24 hours that this run finished. */
   deletions_resumed: number;
-  /** Tombstoned Paddle subscriptions whose cancel this run confirmed. */
-  cancels_confirmed: number;
   /** D1 statements this run used. */
   queries: number;
   /** True when the cursor reached the last account and starts over next run. */
@@ -710,13 +708,6 @@ export type DeletionResume = {
   olderThan: number;
   resume: (db: D1Database, bucket: R2Bucket, accountId: string, now: number) => Promise<void>;
 };
-
-/**
- * Cancels tombstoned Paddle subscriptions whose cancel is not confirmed yet
- * (a webhook that landed after the deletion's last check). Returns how many
- * were confirmed and how many failed; failures are retried on a later run.
- */
-export type CancelSweep = (db: D1Database, now: number) => Promise<{ confirmed: number; failed: number }>;
 
 /** Wraps a D1 binding and counts every statement run on it, batch members included. */
 export function countingD1(inner: D1Database): { db: D1Database; count: () => number } {
@@ -758,13 +749,12 @@ export async function runCloudMaintenance(
   membershipMany: MembershipBatchLookup,
   notifier: CloudNotifier,
   deletions?: DeletionResume,
-  cancelSweep?: CancelSweep,
 ): Promise<MaintenanceResult> {
   const counter = countingD1(env.DB);
   const db = counter.db;
   const bucket = env.SCROLL_CLOUD;
   const result: MaintenanceResult = {
-    checked: 0, purged: 0, notices: 0, failed: 0, reclaimed: 0, deletions_resumed: 0, cancels_confirmed: 0,
+    checked: 0, purged: 0, notices: 0, failed: 0, reclaimed: 0, deletions_resumed: 0,
     queries: 0, wrapped: false,
   };
   await db.prepare("DELETE FROM share_locks WHERE locked_until <= ?1 AND window_started_at <= ?2")
@@ -775,7 +765,7 @@ export async function runCloudMaintenance(
       console.error(JSON.stringify({ kind: "cloud_pending_reclaim_failed", error: String(error) }));
     }
   }
-  // Paddle was canceled before deleting_at was written, so only the R2 and D1 steps remain.
+  // Billing was settled before deleting_at was written, so only the R2 and D1 steps remain.
   // Without a bucket the rows stay, as DELETE /account would refuse with 503.
   if (bucket && deletions) {
     const stuck = await db.prepare(
@@ -791,16 +781,6 @@ export async function runCloudMaintenance(
         result.failed += 1;
         console.error(JSON.stringify({ kind: "account_delete_resume_failed", account_id: accountId, error: String(error) }));
       }
-    }
-  }
-  if (cancelSweep) {
-    try {
-      const swept = await cancelSweep(db, now);
-      result.cancels_confirmed = swept.confirmed;
-      result.failed += swept.failed;
-    } catch (error) {
-      result.failed += 1;
-      console.error(JSON.stringify({ kind: "paddle_tombstone_sweep_failed", error: String(error) }));
     }
   }
   const cursor = (await db.prepare("SELECT value FROM cloud_maintenance_state WHERE name = ?")

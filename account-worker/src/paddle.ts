@@ -11,9 +11,6 @@ export type PaddleCheckout = {
 
 export interface PaddleClient {
   createPortal(customerId: string): Promise<string>;
-  cancelSubscription(subscriptionId: string): Promise<void>;
-  /** Live check: Paddle has the subscription canceled or scheduled to cancel (or does not have it). */
-  cancelSettled?(subscriptionId: string): Promise<boolean>;
   getCustomerEmail(customerId: string): Promise<string | null>;
 }
 
@@ -44,58 +41,6 @@ export class FetchPaddleClient implements PaddleClient {
     return url;
   }
 
-  /**
-   * Resolves once Paddle has the subscription canceled or scheduled to cancel,
-   * judged only from Paddle's own answers: the cancel response, or a fresh read
-   * of the subscription. The request uses effective_from (Paddle API reference,
-   * "Cancel a subscription"; default next_billing_period). A paused subscription
-   * can only be canceled immediately, so one the read shows paused is canceled
-   * with effective_from "immediately". A read answering 404 counts as done: a
-   * subscription Paddle does not have cannot bill again. Any other failure
-   * (network, 5xx, 401, still billable) throws.
-   */
-  async cancelSubscription(subscriptionId: string): Promise<void> {
-    const path = `/subscriptions/${encodeURIComponent(subscriptionId)}`;
-    let cancelError: unknown = null;
-    try {
-      if (paddleCancelSettled(await this.cancelRequest(path, "next_billing_period"))) return;
-    } catch (error) {
-      cancelError = error;
-    }
-    let current: Record<string, unknown> | null;
-    try { current = await this.readSubscription(path); } catch (readError) {
-      throw cancelError ?? readError;
-    }
-    if (current === null || paddleCancelSettled(current)) return;
-    if (stringValue(current.status) === "paused") {
-      if (paddleCancelSettled(await this.cancelRequest(path, "immediately"))) return;
-      throw new Error("paddle cancel of a paused subscription not confirmed");
-    }
-    throw cancelError ?? new Error("paddle cancel not confirmed");
-  }
-
-  /** Live read: true when Paddle has the subscription canceled, scheduled to cancel, or does not have it (404). */
-  async cancelSettled(subscriptionId: string): Promise<boolean> {
-    const current = await this.readSubscription(`/subscriptions/${encodeURIComponent(subscriptionId)}`);
-    return current === null || paddleCancelSettled(current);
-  }
-
-  private async cancelRequest(path: string, effectiveFrom: "next_billing_period" | "immediately"): Promise<Record<string, unknown>> {
-    const response = await this.request(`${path}/cancel`, {
-      method: "POST",
-      body: JSON.stringify({ effective_from: effectiveFrom }),
-    });
-    return asRecord(response.data);
-  }
-
-  /** The subscription entity, or null when Paddle answers 404. */
-  private async readSubscription(path: string): Promise<Record<string, unknown> | null> {
-    try { return asRecord((await this.request(path, { method: "GET" })).data); } catch (error) {
-      if (error instanceof PaddleHttpError && error.status === 404) return null;
-      throw error;
-    }
-  }
-
   async getCustomerEmail(customerId: string): Promise<string | null> {
     const response = await this.request(`/customers/${encodeURIComponent(customerId)}`, { method: "GET" });
     const email = stringValue(asRecord(response.data).email).trim().toLowerCase();
@@ -124,24 +69,12 @@ export class FetchPaddleClient implements PaddleClient {
 }
 
 export class FakePaddleClient implements PaddleClient {
-  readonly canceled: string[] = [];
   readonly portals: string[] = [];
   readonly customerEmails = new Map<string, string>();
 
   async createPortal(customerId: string): Promise<string> {
     this.portals.push(customerId);
     return `https://example.invalid/portal/${encodeURIComponent(customerId)}`;
-  }
-
-  async cancelSubscription(subscriptionId: string): Promise<void> {
-    this.canceled.push(subscriptionId);
-  }
-
-  /** Live cancel state per subscription for tests; unset means canceled through this client. */
-  readonly settled = new Map<string, boolean>();
-
-  async cancelSettled(subscriptionId: string): Promise<boolean> {
-    return this.settled.get(subscriptionId) ?? this.canceled.includes(subscriptionId);
   }
 
   async getCustomerEmail(customerId: string): Promise<string | null> {
@@ -254,10 +187,4 @@ export function asRecord(value: unknown): Record<string, unknown> {
 
 export function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
-}
-
-/** True when Paddle's subscription entity is canceled or has a cancel scheduled. */
-export function paddleCancelSettled(subscription: Record<string, unknown>): boolean {
-  return stringValue(subscription.status) === "canceled"
-    || stringValue(asRecord(subscription.scheduled_change).action) === "cancel";
 }
