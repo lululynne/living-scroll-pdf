@@ -35,15 +35,13 @@ import {
   verifyAppleSignedPayload,
   type AppleVerifyOptions,
 } from "./apple";
-import { LogCloudNotifier, handleCloud, restoreStoppedPurges, runCloudMaintenance, type CloudNotifier, type MaintenanceResult } from "./cloud";
+import { LogCloudNotifier, handleCloud, runCloudMaintenance, type CloudNotifier, type MaintenanceResult } from "./cloud";
 import {
   accountDeleting,
   accountPrefixEmpty,
   chunks,
   cloudRowDeletes,
   purgeAccountObjects,
-  abortPurgeStatement,
-  cloudAccessFrom,
   type MembershipSnapshot,
 } from "./cloud-common";
 import { PUBLIC_HEADERS, handleMcp, handleShareDoor } from "./share";
@@ -81,8 +79,6 @@ export type WorkerServices = {
   // Tests inject a generated root here. The production fetch handler never sets it.
   appleRootDer?: Uint8Array;
   cloudNotifier?: CloudNotifier;
-  // Production hands work that may outlive the response to ctx.waitUntil. Tests leave it unset and the work is awaited.
-  defer?: (task: Promise<unknown>) => void;
 };
 
 const ACCOUNT_COLUMNS =
@@ -137,10 +133,10 @@ type RequestBody = Record<string, unknown>;
 
 export default {
   // Production trusts only the embedded Apple Root CA - G3. Do not pass appleRootDer.
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return handleRequest(request, env, undefined, { defer: (task) => ctx.waitUntil(task) });
+  async fetch(request: Request, env: Env): Promise<Response> {
+    return handleRequest(request, env);
   },
-  // Cron Trigger: cloud lapse reminders and cleanup after the grace period.
+  // Cron Trigger: cloud lapse reminders, stale pending uploads, unfinished account deletions.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(runScheduled(env, Math.floor(controller.scheduledTime / 1000)).then(() => undefined));
   },
@@ -198,43 +194,21 @@ export async function handleRequest(
     if (request.method === "POST" && path === "/auth/request-code") return requestCode(request, env, now, origin, services);
     if (request.method === "POST" && path === "/auth/verify") return verifyCode(request, env, now, origin);
     if (request.method === "POST" && path === "/auth/logout") return logout(request, env, now, origin);
-    if (request.method === "GET" && path === "/me") return me(request, env, now, origin, services);
+    if (request.method === "GET" && path === "/me") return me(request, env, now, origin);
     if (request.method === "POST" && path === "/usage/consume") return consume(request, env, now, origin);
     if (request.method === "POST" && path === "/usage/reconcile") return reconcile(request, env, now, origin);
     if (request.method === "POST" && path === "/billing/checkout") return checkout(request, env, now, origin);
     if (request.method === "POST" && path === "/billing/checkout/redeem") return redeemCheckout(request, env, now, origin);
     if (request.method === "GET" && path === "/billing/portal") return portal(request, env, now, origin, services);
-    // Membership writes abort any cloud cleanup in their own batch; the trash then goes back (revision 19).
-    if (request.method === "POST" && path === "/paddle/webhook") return afterMembershipWrite(paddleWebhook(request, env, now, origin, services), env, now, services);
-    if (request.method === "POST" && path === "/apple/transactions") return afterMembershipWrite(appleTransaction(request, env, now, origin, services), env, now, services);
-    if (request.method === "POST" && path === "/apple/notifications") return afterMembershipWrite(appleNotification(request, env, now, origin, services), env, now, services);
+    if (request.method === "POST" && path === "/paddle/webhook") return paddleWebhook(request, env, now, origin, services);
+    if (request.method === "POST" && path === "/apple/transactions") return appleTransaction(request, env, now, origin, services);
+    if (request.method === "POST" && path === "/apple/notifications") return appleNotification(request, env, now, origin, services);
     if (request.method === "DELETE" && path === "/account") return deleteAccount(request, env, now, origin, services);
     return json({ error: "not_found" }, 404, origin);
   } catch (error) {
     console.error(redactSecrets(JSON.stringify({ kind: "unhandled", error: String(error) })));
     return json({ error: "server_error" }, 500, origin);
   }
-}
-
-/**
- * Revision 19: after a membership route has answered, moves trashed objects
- * back for every account whose cleanup is now stopped. Failures are logged;
- * the cron retries each run.
- */
-async function afterMembershipWrite(response: Promise<Response>, env: Env, now: number, services: WorkerServices): Promise<Response> {
-  const done = await response;
-  await scheduleRestore(env, now, services);
-  return done;
-}
-
-function scheduleRestore(env: Env, now: number, services: WorkerServices): Promise<void> | void {
-  const bucket = env.SCROLL_CLOUD;
-  if (!bucket) return;
-  const task = restoreStoppedPurges(env.DB, bucket, now, 3).then(() => undefined, (error: unknown) => {
-    console.error(JSON.stringify({ kind: "cloud_restore_failed", error: String(error) }));
-  });
-  if (services.defer) services.defer(task);
-  else return task;
 }
 
 function corsHeaders(origin: string): Record<string, string> {
@@ -484,27 +458,12 @@ async function logout(request: Request, env: Env, now: number, origin: string): 
   return json({ ok: true }, 200, origin);
 }
 
-async function me(request: Request, env: Env, now: number, origin: string, services: WorkerServices): Promise<Response> {
+async function me(request: Request, env: Env, now: number, origin: string): Promise<Response> {
   const session = await requireSession(request, env, now, origin);
   if (session instanceof Response) return session;
   const account = await accountById(env.DB, session.account.id);
   if (!account) return json({ error: "unauthorized" }, 401, origin);
-  if (await abortPurgeIfRetained(env.DB, account.id, now)) await scheduleRestore(env, now, services);
   return json(await mePayload(env.DB, account, now, iosViewEnvironment(request)), 200, origin);
-}
-
-/**
- * /me saw the account's cloud still kept (member, or within cloud_retain_until
- * plus the grace): a cron purge claim, or a purge already deleting, stops.
- */
-async function abortPurgeIfRetained(db: D1Database, accountId: string, now: number): Promise<boolean> {
-  const mark = await db.prepare(
-    "SELECT 1 AS marked FROM cloud_accounts WHERE account_id = ? AND (purge_claimed_at IS NOT NULL OR purge_started_at IS NOT NULL)",
-  ).bind(accountId).first();
-  if (!mark) return false;
-  if (cloudAccessFrom(await cloudMembership(db, accountId, now), now).state === "none") return false;
-  await abortPurgeStatement(db, accountId, now).run();
-  return true;
 }
 
 async function accountById(db: D1Database, accountId: string): Promise<AccountRow | null> {
@@ -551,7 +510,7 @@ async function cloudMembershipMany(db: D1Database, accountIds: string[], now: nu
       const active = membershipIsActive(account, now) || paddleEnds.some((end) => end > now)
         || rows.some((row) => iosIsActive(row, now));
       // cloud_retain_until (revision 18) holds every end ever written, so a
-      // write that moved an end earlier never brings the cleanup forward.
+      // write that moved an end earlier never brings the grace end forward.
       const ends = [untilSeconds(account.member_until), ...paddleEnds, ...rows.map((row) => untilSeconds(row.member_until)),
         account.cloud_retain_until]
         .filter((value): value is number => value !== null && value > 0);
@@ -1140,8 +1099,6 @@ async function applyPaddleMembership(
          event_at = CASE WHEN ${ENTITLEMENT_EVENT_NEWER_SQL} THEN excluded.event_at ELSE entitlements.event_at END,
          updated_at = excluded.updated_at`,
     ).bind(account.id, null, null, paddleWillRenew(status), occurred, eventID, now),
-    // Any membership write stops a cloud cleanup in the same batch; the cron decides again.
-    ...[...new Set([account.id, rowAccount])].map((owner) => abortPurgeStatement(db, owner, now)),
   );
   return write();
 }
@@ -1827,7 +1784,7 @@ async function saveIosEntitlement(
   const renewalAt = willRenew === null ? null : eventAt;
   const renewalId = willRenew === null ? null : eventID;
   try {
-    // One batch: the entitlement, the cloud retention, and stopping any cloud cleanup.
+    // One batch: the entitlement and the cloud retention.
     await db.batch([db.prepare(
       `INSERT INTO entitlements (
          account_id, platform, environment, source, plan, member_until, will_renew,
@@ -1847,7 +1804,6 @@ async function saveIosEntitlement(
        WHERE ${MEMBERSHIP_NEWER_SQL} OR ${RENEWAL_FROM_MEMBERSHIP_SQL}`,
     ).bind(accountId, storedEnvironment, plan, memberUntil, willRenew, original, eventAt, eventID, renewalAt, renewalId, now),
       appleRetainStatement(db, accountId, retain),
-      abortPurgeStatement(db, accountId, now),
     ]);
   } catch (error) {
     if (isIosOriginalConflict(error) || isIosEnvironmentKeyConflict(error)) throw new IosOriginalOwnedError();

@@ -15,6 +15,7 @@ import {
   parseCertificate,
   verifyAppleSignedPayload,
 } from "../src/apple.ts";
+import { checkBindCount } from "./d1-limit.js";
 import { makeChain, signJws, tamperJws } from "./apple-chain.js";
 
 class Prepared {
@@ -23,7 +24,7 @@ class Prepared {
     this.sql = sql;
     this.values = values;
   }
-  bind(...values) { return new Prepared(this.db, this.sql, values); }
+  bind(...values) { checkBindCount(this.sql, values); return new Prepared(this.db, this.sql, values); }
   run() {
     const result = this.db.prepare(this.sql).run(...this.values);
     return { success: true, meta: { changes: Number(result.changes) } };

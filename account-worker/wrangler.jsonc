@@ -29,8 +29,6 @@
     "APPLE_ENVIRONMENTS": "Sandbox,Production",
     // Base for share links, manifest URLs, and the MCP endpoint in copy_for_ai.
     "PUBLIC_API_ORIGIN": "https://api.scroll.mymomentsmaker.com"
-    // CLOUD_PURGE_ENABLED stays unset (cleanup off: the cron reminds and marks but deletes nothing).
-    // Set it to "1" only after the reminder emails are live and the coordinator has signed off.
   },
   // Member cloud space. Keys: u/<account_id>/<item_id>/<original|thumb>.
   // The bucket is created by the coordinator at deploy time.
@@ -40,8 +38,8 @@
       "bucket_name": "living-scroll-cloud"
     }
   ],
-  // Daily cloud maintenance: lapse reminders (7 days, 1 day) and, when CLOUD_PURGE_ENABLED is on, cleanup after the
-  // 30 day grace: to trash/ first, deleted 7 days later.
+  // Daily cloud maintenance: lapse reminders (7 days, 1 day), stale pending uploads, unfinished account deletions.
+  // No customer file is deleted on expiry (revision 20).
   "triggers": {
     "crons": ["17 3 * * *"]
   },

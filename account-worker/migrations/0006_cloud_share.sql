@@ -19,15 +19,10 @@ CREATE TABLE IF NOT EXISTS cloud_items (
   width INTEGER,
   height INTEGER,
   created_at INTEGER NOT NULL,
-  deleted_at INTEGER,
-  -- Revision 19: the first cleanup stage moved this item's objects to
-  -- trash/u/<account_id>/<id>/<trashed_at>/. The second stage deletes them 7
-  -- days later; a restore moves them back and sets this to NULL.
-  trashed_at INTEGER
+  deleted_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS cloud_items_account ON cloud_items(account_id, deleted_at, created_at);
-CREATE INDEX IF NOT EXISTS cloud_items_trashed ON cloud_items(account_id) WHERE trashed_at IS NOT NULL;
 
 -- Per-account cloud settings. quota_bytes NULL means the default (100 MiB).
 -- notice_* hold the lapse reminder state for one grace period. When the grace
@@ -41,23 +36,7 @@ CREATE TABLE IF NOT EXISTS cloud_accounts (
   updated_at INTEGER NOT NULL,
   -- DELETE /account has started. From then on every cloud write and every new
   -- purchase is refused. Cleared only by the final batch that removes the account.
-  deleting_at INTEGER,
-  -- The cron has claimed this account for cleanup after the grace period.
-  -- Every membership write sets it back to NULL in its own batch.
-  -- Older than 30 minutes = stale.
-  purge_claimed_at INTEGER,
-  -- Written under the claim right before the first R2 delete; cloud writes stay
-  -- frozen while it is set. A membership write clears it too (revision 18): the
-  -- cron checks before every R2 batch and stops.
-  purge_started_at INTEGER,
-  -- A membership write found a claim or a started purge and stopped it
-  -- (revision 18). The next cron run decides again from cloud_retain_until.
-  purge_aborted_at INTEGER,
-  -- Revision 19: the cron is moving one batch to trash (copy, then delete the
-  -- originals). A restore that sees it fresh (under 30 minutes) copies back
-  -- but keeps the trash copies and trashed_at; the cron restores that batch
-  -- itself if the purge was stopped meanwhile. Not cleared by membership writes.
-  trash_moving_at INTEGER
+  deleting_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS share_packages (
@@ -86,7 +65,7 @@ CREATE TABLE IF NOT EXISTS share_items (
 CREATE INDEX IF NOT EXISTS share_items_item ON share_items(item_id);
 
 -- An upload in flight. Written before the R2 put and removed in the same
--- batch that books the cloud_items row. Account deletion and cleanup leave
+-- batch that books the cloud_items row. Account deletion leaves
 -- these rows alone: the cron removes a row only after its object is gone.
 -- reclaim_started_at: the cron has taken the row; a booking that sees it set
 -- is refused, so a reclaimed object is never booked.
@@ -200,9 +179,9 @@ INSERT OR IGNORE INTO account_paddle_customers (account_id, customer_id, first_s
     FROM subscriptions s JOIN accounts a ON a.id = s.account_id
    WHERE s.source = 'paddle' AND s.paddle_customer_id IS NOT NULL;
 
--- Cloud retention (revision 18). Unix seconds. Deleting cloud originals cannot
--- be undone, so cleanup reads these, not the membership shown to the customer:
--- the cron deletes only once cloud_retain_until + 30 days has passed.
+-- Cloud retention (revision 18). Unix seconds. The cron computes the grace
+-- end from these (cloud_retain_until + 30 days), not from the membership shown
+-- to the customer. Revision 20: the cron only reminds and logs; it deletes nothing.
 -- cloud_retain_until only grows: every membership write (Paddle webhook, Apple
 -- transaction or notification) merges its end in with MAX. The one exception is
 -- an Apple refund or revocation (REFUND, REVOKE, a transaction with

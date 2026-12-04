@@ -17,7 +17,6 @@ import {
   isoOrNull,
   shareExpired,
   liveShareItems,
-  notPurgingSql,
   normalizeShareKey,
   objectKey,
   publicApiOrigin,
@@ -90,7 +89,7 @@ export async function loadLiveShare(host: ShareHost, slug: string): Promise<Shar
   if (!SHARE_SLUG_PATTERN.test(slug)) return null;
   const row = await host.env.DB.prepare(
     `SELECT id, account_id, slug, secret_hash, title, include_summary, expires_at, revoked_at, created_at, last_access_at, access_count
-       FROM share_packages WHERE slug = ? AND ${notPurgingSql("share_packages.account_id")}`,
+       FROM share_packages WHERE slug = ?`,
   ).bind(slug).first<SharePackageRow>();
   if (!row || row.revoked_at !== null) return null;
   if (shareExpired(row.expires_at, host.now)) return null;

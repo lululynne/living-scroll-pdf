@@ -14,18 +14,6 @@ export const SHARE_FAIL_LIMIT = 10;
 export const SHARE_LOCK_SECONDS = 15 * 60;
 /** Signed download links handed out by a ?key= manifest or MCP live this long. */
 export const SHARE_DOWNLOAD_TOKEN_SECONDS = 10 * 60;
-/** A cron purge claim older than this is treated as abandoned and may be taken again. */
-export const PURGE_CLAIM_STALE_SECONDS = 30 * 60;
-/** Revision 19: a lapsed account's objects sit in trash/ this long before the second stage deletes them. */
-export const CLOUD_TRASH_HOLD_SECONDS = 7 * 24 * 60 * 60;
-/**
- * Revision 19: cleanup of lapsed accounts deletes nothing unless
- * CLOUD_PURGE_ENABLED is "1" or "true". Unset (the default) means off.
- */
-export function cloudPurgeEnabled(env: { CLOUD_PURGE_ENABLED?: string }): boolean {
-  const value = (env.CLOUD_PURGE_ENABLED ?? "").trim().toLowerCase();
-  return value === "1" || value === "true";
-}
 /**
  * Pending uploads older than this are reclaimed by the cron. Far longer than
  * any upload request can run, so the reclaim never races an upload whose
@@ -99,35 +87,6 @@ export function accountPrefix(accountId: string): string {
   return `u/${accountId}/`;
 }
 
-/**
- * Where the first cleanup stage moves an object (revision 19). trashedAt is
- * cloud_items.trashed_at, so a later move of the same item never shares a key
- * with an older copy that a restore may still be removing.
- */
-export function trashKey(accountId: string, itemId: string, trashedAt: number, variant: "original" | "thumb"): string {
-  return `trash/u/${accountId}/${itemId}/${trashedAt}/${variant}`;
-}
-
-export function trashPrefix(accountId: string): string {
-  return `trash/u/${accountId}/`;
-}
-
-/**
- * Copies one R2 object (get, then put of its body with the same metadata).
- * False when the source is absent. Throws when R2 fails or the stored size
- * differs from the source.
- */
-export async function copyObject(bucket: R2Bucket, from: string, to: string): Promise<boolean> {
-  const source = await bucket.get(from);
-  if (!source) return false;
-  const stored = await bucket.put(to, source.body, {
-    httpMetadata: source.httpMetadata,
-    customMetadata: source.customMetadata,
-  });
-  if (!stored || stored.size !== source.size) throw new Error(`copy of ${from} stored ${stored?.size} of ${source.size} bytes`);
-  return true;
-}
-
 /** Largest |seconds| a JavaScript Date can hold. */
 const MAX_DATE_SECONDS = 8.64e12;
 
@@ -179,7 +138,7 @@ export async function liveShareItems(db: D1Database, packageId: string): Promise
   const rows = await db.prepare(
     `SELECT c.id, c.account_id, c.title, c.bytes, c.sha256, c.crc32, c.content_type, c.width, c.height, c.created_at, c.deleted_at
        FROM share_items si JOIN cloud_items c ON c.id = si.item_id
-      WHERE si.package_id = ? AND c.deleted_at IS NULL AND ${notPurgingSql("c.account_id")}
+      WHERE si.package_id = ? AND c.deleted_at IS NULL
       ORDER BY si.sort`,
   ).bind(packageId).all<CloudItemRow>();
   return rows.results;
@@ -222,45 +181,12 @@ export function cloudRowDeletes(db: D1Database, accountId: string): D1PreparedSt
   ];
 }
 
-/**
- * SQL that is true unless a purge of the given account has started. Once the
- * purge has started its objects may already be gone from R2, so every read
- * (cloud list, download, export, shares) treats the account's items and
- * shares as absent until the purge has finished. column is the SQL expression
- * holding the account id.
- */
-export function notPurgingSql(column: string): string {
-  return `NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ${column} AND purge_started_at IS NOT NULL)`;
-}
+/** SQL that is true while cloud writes for account ?1 must be refused: account deletion has started. */
+export const CLOUD_FROZEN_SQL = "EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ?1 AND deleting_at IS NOT NULL)";
 
-/**
- * SQL that is true while cloud writes for account ?1 must be refused:
- * account deletion has started, a fresh cron purge claim holds it, or a purge
- * has started deleting objects (nothing new may be booked until it ends or a membership write aborts it).
- * ?2 is the oldest purge_claimed_at that still counts (now - 30 minutes).
- */
-export const CLOUD_FROZEN_SQL = `EXISTS (SELECT 1 FROM cloud_accounts
-   WHERE account_id = ?1 AND (deleting_at IS NOT NULL OR purge_claimed_at > ?2 OR purge_started_at IS NOT NULL))`;
-
-export async function cloudWritesFrozen(db: D1Database, accountId: string, now: number): Promise<boolean> {
-  const row = await db.prepare(`SELECT ${CLOUD_FROZEN_SQL} AS frozen`)
-    .bind(accountId, now - PURGE_CLAIM_STALE_SECONDS).first<{ frozen: number }>();
+export async function cloudWritesFrozen(db: D1Database, accountId: string): Promise<boolean> {
+  const row = await db.prepare(`SELECT ${CLOUD_FROZEN_SQL} AS frozen`).bind(accountId).first<{ frozen: number }>();
   return Number(row?.frozen ?? 0) === 1;
-}
-
-/**
- * A membership write (revision 18): stop any cron cleanup of this account. The
- * claim and the start are both cleared; a purge that had started is marked
- * aborted (purge_aborted_at). The cron checks the marks before every R2
- * delete and stops once they are gone; its next run decides again from
- * cloud_retain_until. Meant to go into the same D1 batch as the write.
- */
-export function abortPurgeStatement(db: D1Database, accountId: string, now: number): D1PreparedStatement {
-  return db.prepare(`UPDATE cloud_accounts
-      SET purge_aborted_at = CASE WHEN purge_started_at IS NOT NULL THEN ?2 ELSE purge_aborted_at END,
-          purge_claimed_at = NULL, purge_started_at = NULL, updated_at = ?2
-    WHERE account_id = ?1 AND (purge_claimed_at IS NOT NULL OR purge_started_at IS NOT NULL)`)
-    .bind(accountId, now);
 }
 
 /** True once DELETE /account has started for this account. */
@@ -270,38 +196,26 @@ export async function accountDeleting(db: D1Database, accountId: string): Promis
   return Boolean(row);
 }
 
-/** Deletes the given R2 keys, 1000 per call. */
-export async function deleteObjects(bucket: R2Bucket, keys: string[]): Promise<void> {
-  for (let offset = 0; offset < keys.length; offset += 1000) {
-    await bucket.delete(keys.slice(offset, offset + 1000));
-  }
-}
-
-/** Deletes every R2 object under u/<account_id>/ and trash/u/<account_id>/. */
+/** Deletes every R2 object under u/<account_id>/. */
 export async function purgeAccountObjects(bucket: R2Bucket, accountId: string): Promise<number> {
+  let cursor: string | undefined;
   let removed = 0;
-  for (const prefix of [accountPrefix(accountId), trashPrefix(accountId)]) {
-    let cursor: string | undefined;
-    do {
-      const page = await bucket.list({ prefix, cursor, limit: 1000 });
-      const keys = page.objects.map((object) => object.key);
-      if (keys.length > 0) {
-        await bucket.delete(keys);
-        removed += keys.length;
-      }
-      cursor = page.truncated ? page.cursor : undefined;
-    } while (cursor);
-  }
+  do {
+    const page = await bucket.list({ prefix: accountPrefix(accountId), cursor, limit: 1000 });
+    const keys = page.objects.map((object) => object.key);
+    if (keys.length > 0) {
+      await bucket.delete(keys);
+      removed += keys.length;
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
   return removed;
 }
 
-/** True when no R2 object is left under u/<account_id>/ or trash/u/<account_id>/. */
+/** True when no R2 object is left under u/<account_id>/. */
 export async function accountPrefixEmpty(bucket: R2Bucket, accountId: string): Promise<boolean> {
-  for (const prefix of [accountPrefix(accountId), trashPrefix(accountId)]) {
-    const page = await bucket.list({ prefix, limit: 1 });
-    if (page.objects.length > 0) return false;
-  }
-  return true;
+  const page = await bucket.list({ prefix: accountPrefix(accountId), limit: 1 });
+  return page.objects.length === 0;
 }
 
 /** Every R2 key under u/<account_id>/. */
