@@ -3035,7 +3035,13 @@ describe("revision 12: deletion cancels only subscriptions with hard attribution
     const response = await sendPaddle(yearlyFor("evt_r12_race", "sub_r12_race", "ctm_sub_r12_a", "r12-payer@example.com"),
                                       { paddleClient: client }, hooked);
     expect(marked).toBe(true);
-    expect(response.status).toBe(200);
+    // The mark landed after the read: the batch's guard fails, nothing is written, Paddle resends (revision 14).
+    expect(response.status).toBe(503);
+    expect(count("subscriptions WHERE id = 'sub_r12_race'")).toBe(0);
+    expect(unattributed("sub_r12_race")).toBeNull();
+    expect(count("webhook_events WHERE event_id = 'evt_r12_race'")).toBe(0);
+    expect((await sendPaddle(yearlyFor("evt_r12_race", "sub_r12_race", "ctm_sub_r12_a", "r12-payer@example.com"),
+                             { paddleClient: client })).status).toBe(200);
     expect(count("subscriptions WHERE id = 'sub_r12_race'")).toBe(0);
     expect(unattributed("sub_r12_race").customer_id).toBe("ctm_sub_r12_a");
 
@@ -3144,6 +3150,8 @@ describe("revision 13: subscription ownership does not depend on event order", (
       && values[0] === subscriptionId && values.at(-1) === attribution;
     const wrap = (statement, sql, values = []) => ({
       inner: statement,
+      sql,
+      values,
       bind: (...bound) => wrap(statement.bind(...bound), sql, bound),
       async run() {
         if (!matches(sql, values)) return statement.run();
@@ -3156,10 +3164,19 @@ describe("revision 13: subscription ownership does not depend on event order", (
       first: (...args) => statement.first(...args),
       all: () => statement.all(),
     });
+    // The subscription write runs inside the webhook's batch (revision 14): the whole batch is held.
+    const batch = async (statements) => {
+      if (!statements.some((s) => matches(s.sql, s.values))) return inner.batch(statements.map((s) => s.inner));
+      fired = true;
+      const out = side === "after" ? inner.batch(statements.map((s) => s.inner)) : null;
+      reached();
+      await continued;
+      return out ?? inner.batch(statements.map((s) => s.inner));
+    };
     return {
       suspended,
       release,
-      env: { ...env, DB: { prepare: (sql) => wrap(inner.prepare(sql), sql), batch: (statements) => inner.batch(statements.map((s) => s.inner)), exec: (sql) => inner.exec(sql) } },
+      env: { ...env, DB: { prepare: (sql) => wrap(inner.prepare(sql), sql), batch, exec: (sql) => inner.exec(sql) } },
     };
   }
 
@@ -3209,7 +3226,11 @@ describe("revision 13: subscription ownership does not depend on event order", (
                                        claim: user.accountId, offset: 2, update: true, yearly: true }))).status).toBe(200);
     expect(row("sub_r13_missed").attribution).toBe("inferred");
     hold.release();
-    expect((await older).status).toBe(200);
+    // The row changed after the read: nothing written, 503; Paddle's resend upgrades it (revision 14).
+    expect((await older).status).toBe(503);
+    expect(row("sub_r13_missed").attribution).toBe("inferred");
+    expect((await sendPaddle(payment({ id: "evt_r13_m1", subscription: "sub_r13_missed", customer: "ctm_r13_m", email: user.email,
+                                       claim: user.accountId, offset: 1 }))).status).toBe(200);
     expect(row("sub_r13_missed")).toEqual({ account_id: user.accountId, attribution: "hard" });
     // The newer event's state stays.
     expect(env.DB.prepare("SELECT price_id, event_id FROM subscriptions WHERE id = 'sub_r13_missed'").first())
@@ -3263,7 +3284,11 @@ describe("revision 13: subscription ownership does not depend on event order", (
     expect((await sendPaddle(payment({ id: "evt_r13_r1", subscription: "sub_r13_race", customer: "ctm_r13_race", email: a.email,
                                        claim: a.accountId, offset: 1 }))).status).toBe(200);
     hold.release();
-    expect((await second).status).toBe(200);
+    // Nothing written, 503 (revision 14); the resend sees A's hard row and records the conflict.
+    expect((await second).status).toBe(503);
+    expect(reasonOf("sub_r13_race")).toBeUndefined();
+    expect((await sendPaddle(payment({ id: "evt_r13_r2", subscription: "sub_r13_race", customer: "ctm_r13_race", email: b.email,
+                                       claim: b.accountId, offset: 2 }))).status).toBe(200);
     expect(row("sub_r13_race")).toEqual({ account_id: a.accountId, attribution: "hard" });
     expect(reasonOf("sub_r13_race")).toBe("hard_conflict");
     expect(env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(b.accountId).first().plan).toBe("free");
@@ -3286,7 +3311,7 @@ describe("revision 13: subscription ownership does not depend on event order", (
     expect(unattributed("sub_r13_queue")).not.toBeNull();
   });
 
-  it("the account is deleted before the subscription write: no foreign key error, 200, waits as account_missing (codex review 10, case 4)", async () => {
+  it("the account is deleted before the subscription write: nothing written, 503, the resend waits for a person (codex review 10, case 4)", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const user = { ...(await login("r13-fk@example.com")), email: "r13-fk@example.com" };
     for (const attribution of ["inferred", "hard"]) {
@@ -3302,13 +3327,18 @@ describe("revision 13: subscription ownership does not depend on event order", (
       await paused(hold, pending);
       expect((await call("/account", { method: "DELETE" }, user.token, { paddleClient: trackingPaddle() })).status).toBe(200);
       hold.release();
-      expect((await pending).status).toBe(200);
+      expect((await pending).status).toBe(503);
       expect(row(id)).toBeNull();
-      expect(reasonOf(id)).toBe("account_missing");
+      expect(reasonOf(id)).toBeUndefined();
+      expect(count("webhook_events WHERE event_id = ?", `evt_${id}`)).toBe(0);
+      expect((await sendPaddle(payment({ id: `evt_${id}`, subscription: id, customer: `ctm_${id}`, email: user.email,
+                                         claim: attribution === "hard" ? user.accountId : undefined }))).status).toBe(200);
+      expect(row(id)).toBeNull();
+      expect(reasonOf(id)).toBe(attribution === "hard" ? "claimed_account_missing" : "no_account");
     }
   });
 
-  it("migration 0006: old Paddle rows become inferred unless a redeemed ticket of the same account and price backs them (codex review 10, case 5)", () => {
+  it("migration 0006: every old Paddle row stays inferred, a redeemed ticket of the same account and price included (codex review 11, case 3)", () => {
     const db = new DatabaseSync(":memory:");
     db.exec(migrations.slice(0, -1).join("\n"));
     const insertAccount = db.prepare("INSERT INTO accounts (id, email, paddle_customer_id, created_at, updated_at) VALUES (?, ?, ?, 1, 1)");
@@ -3326,8 +3356,187 @@ describe("revision 13: subscription ownership does not depend on event order", (
     insertSub.run("sub_contradicted", "acc_other", "ctm_someone_else");
     db.exec(migrations.at(-1));
     const attr = (id) => db.prepare("SELECT attribution FROM subscriptions WHERE id = ?").get(id).attribution;
-    expect(attr("sub_proof")).toBe("hard");
+    expect(attr("sub_proof")).toBe("inferred");
     expect(attr("sub_legacy")).toBe("inferred");
     expect(attr("sub_contradicted")).toBe("inferred");
+  });
+
+  describe("revision 14: decide first, write once; doubtful ownership never moves money", () => {
+    const customerOf = (id) => env.DB.prepare("SELECT paddle_customer_id FROM subscriptions WHERE id = ?").bind(id).first()?.paddle_customer_id;
+    function portalClient() {
+      const portals = [];
+      return { portals, client: { ...trackingPaddle(), async createPortal(id) { portals.push(id); return "https://example.invalid/portal"; } } };
+    }
+
+    it("a 503 writes nothing: an inferred event losing the race to a hard write leaves no foreign customer id on the hard row (codex review 11, case 1)", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const a = { ...(await login("r14-ca@example.com")), email: "r14-ca@example.com" };
+      const b = { ...(await login("r14-cb@example.com")), email: "r14-cb@example.com" };
+      await redeemedCheckout(b.token);
+      // B's own subscription binds ctm_r14_b to B.
+      expect((await sendPaddle(payment({ id: "evt_r14_b", subscription: "sub_r14_b", customer: "ctm_r14_b", email: b.email, claim: b.accountId }))).status).toBe(200);
+      await redeemedCheckout(a.token);
+      // An event for A's subscription carrying B's customer id: inferred to B, held before its write.
+      const late = () => payment({ id: "evt_r14_late", subscription: "sub_r14_a", customer: "ctm_r14_b", email: b.email,
+                                   offset: 3, update: true, yearly: true });
+      const hold = suspendedEnv("sub_r14_a", "inferred", "before");
+      const pending = sendPaddle(late(), {}, hold.env);
+      await paused(hold, pending);
+      expect((await sendPaddle(payment({ id: "evt_r14_a", subscription: "sub_r14_a", customer: "ctm_r14_a", email: a.email,
+                                         claim: a.accountId, offset: 2 }))).status).toBe(200);
+      hold.release();
+      expect((await pending).status).toBe(503);
+      expect(row("sub_r14_a")).toEqual({ account_id: a.accountId, attribution: "hard" });
+      expect(customerOf("sub_r14_a")).toBe("ctm_r14_a");
+      expect(count("webhook_events WHERE event_id = 'evt_r14_late'")).toBe(0);
+      expect(count("webhook_logs WHERE event_id = 'evt_r14_late'")).toBe(0);
+      expect(env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(b.accountId).first().plan).toBe("member");
+
+      // Paddle's resend: the row is A's hard row, ctm_r14_b is B's, so it is not written.
+      expect((await sendPaddle(late())).status).toBe(200);
+      expect(row("sub_r14_a")).toEqual({ account_id: a.accountId, attribution: "hard" });
+      expect(customerOf("sub_r14_a")).toBe("ctm_r14_a");
+      const { portals, client } = portalClient();
+      expect((await call("/billing/portal", {}, a.token, { paddleClient: client })).status).toBe(200);
+      expect(portals).toEqual(["ctm_r14_a"]);
+    });
+
+    it("any 503 branch writes no log row either", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const a = await login("r14-log@example.com");
+      const event = JSON.stringify({
+        event_id: "evt_r14_noperiod", event_type: "subscription.created", occurred_at: new Date(now * 1000).toISOString(),
+        data: { id: "sub_r14_noperiod", status: "active", customer_id: "ctm_r14_noperiod", customer: { email: "r14-log@example.com" },
+                items: [{ price: { id: "pri_test_monthly" } }], custom_data: { account_id: a.accountId } },
+      });
+      expect((await sendPaddle(event)).status).toBe(503);
+      expect(count("webhook_logs WHERE event_id = 'evt_r14_noperiod'")).toBe(0);
+      expect(count("webhook_events WHERE event_id = 'evt_r14_noperiod'")).toBe(0);
+      expect(count("subscriptions WHERE id = 'sub_r14_noperiod'")).toBe(0);
+    });
+
+    it("a redeemed ticket for X outranks an inferred row of Y: X's hard row, deleting X cancels it, Y's portal does not open it (codex review 11, case 2)", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const y = { ...(await login("r14-y@example.com")), email: "r14-y@example.com" };
+      const x = { ...(await login("r14-x@example.com")), email: "r14-x@example.com" };
+      // Y's row comes from an email match only.
+      expect((await sendPaddle(payment({ id: "evt_r14_y", subscription: "sub_r14_t", customer: "ctm_r14_t", email: y.email }))).status).toBe(200);
+      expect(row("sub_r14_t")).toEqual({ account_id: y.accountId, attribution: "inferred" });
+      // Only a hard row's customer id opens the portal.
+      expect((await call("/billing/portal", {}, y.token)).status).toBe(409);
+
+      await redeemedCheckout(x.token);
+      expect((await sendPaddle(payment({ id: "evt_r14_x", subscription: "sub_r14_t", customer: "ctm_r14_t", email: y.email,
+                                         claim: x.accountId, offset: 1, update: true }))).status).toBe(200);
+      expect(row("sub_r14_t")).toEqual({ account_id: x.accountId, attribution: "hard" });
+      // ctm_r14_t is bound to Y by inference: the hard row does not carry it.
+      expect(customerOf("sub_r14_t")).toBeNull();
+      expect((await call("/billing/portal", {}, x.token)).status).toBe(409);
+
+      const yDelete = trackingPaddle();
+      expect((await call("/account", { method: "DELETE" }, y.token, { paddleClient: yDelete })).status).toBe(200);
+      expect(yDelete.canceled).toEqual([]);
+      const xDelete = trackingPaddle();
+      expect((await call("/account", { method: "DELETE" }, x.token, { paddleClient: xDelete })).status).toBe(200);
+      expect(xDelete.canceled).toEqual(["sub_r14_t"]);
+    });
+
+    it("two subscriptions of one account and price with a redeemed ticket: 0006 leaves both inferred, the deletion cancels neither (codex review 11, case 3)", async () => {
+      const db = new DatabaseSync(":memory:");
+      db.exec(migrations.slice(0, -1).join("\n"));
+      db.prepare("INSERT INTO accounts (id, email, paddle_customer_id, created_at, updated_at) VALUES ('acc_two', 'two@example.com', NULL, 1, 1)").run();
+      db.prepare(`INSERT INTO checkout_tickets (ticket_hash, account_id, price_id, plan, custom_data, expires_at, created_at, used_at, redeemed_source)
+                  VALUES ('t_two', 'acc_two', 'pri_year', 'yearly', '{}', 9, 1, 2, 'web')`).run();
+      const insertOld = db.prepare(`INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, occurred_at, updated_at)
+                                    VALUES (?, 'acc_two', 'paddle', NULL, 'pri_year', 'active', 1, 1)`);
+      insertOld.run("sub_two_1");
+      insertOld.run("sub_two_2");
+      db.exec(migrations.at(-1));
+      expect(db.prepare("SELECT id, attribution FROM subscriptions ORDER BY id").all().map((r) => ({ ...r })))
+        .toEqual([{ id: "sub_two_1", attribution: "inferred" }, { id: "sub_two_2", attribution: "inferred" }]);
+
+      const user = await login("r14-two@example.com");
+      await redeemedCheckout(user.token);
+      for (const id of ["sub_r14_two_1", "sub_r14_two_2"]) {
+        env.DB.prepare(
+          `INSERT INTO subscriptions (id, account_id, source, price_id, status, current_period_ends_at, occurred_at, updated_at)
+           VALUES (?, ?, 'paddle', 'pri_test_monthly', 'active', ?, ?, ?)`,
+        ).bind(id, user.accountId, new Date((now + 30 * DAY) * 1000).toISOString(), now, now).run();
+      }
+      const client = trackingPaddle();
+      expect((await call("/account", { method: "DELETE" }, user.token, { paddleClient: client })).status).toBe(200);
+      expect(client.canceled).toEqual([]);
+      expect(reasonOf("sub_r14_two_1")).toBe("account_deleted");
+      expect(reasonOf("sub_r14_two_2")).toBe("account_deleted");
+    });
+
+    it("an open hard_conflict: no automatic cancel (webhook, deletion, cron), no portal, ordinary events keep it (codex review 11, case 4)", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const a = { ...(await login("r14-fa@example.com")), email: "r14-fa@example.com" };
+      const b = { ...(await login("r14-fb@example.com")), email: "r14-fb@example.com" };
+      await redeemedCheckout(a.token);
+      await redeemedCheckout(b.token);
+      expect((await sendPaddle(payment({ id: "evt_r14_f1", subscription: "sub_r14_f", customer: "ctm_r14_f", email: a.email, claim: a.accountId }))).status).toBe(200);
+      expect((await sendPaddle(payment({ id: "evt_r14_f2", subscription: "sub_r14_f", customer: "ctm_r14_f", email: b.email,
+                                         claim: b.accountId, offset: 1, update: true }))).status).toBe(200);
+      expect(reasonOf("sub_r14_f")).toBe("hard_conflict");
+      // An ordinary event for the recorded owner does not close the conflict.
+      expect((await sendPaddle(payment({ id: "evt_r14_f3", subscription: "sub_r14_f", customer: "ctm_r14_f", email: a.email,
+                                         offset: 2, update: true }))).status).toBe(200);
+      expect(reasonOf("sub_r14_f")).toBe("hard_conflict");
+      expect((await call("/billing/portal", {}, a.token)).status).toBe(409);
+
+      // A's deletion has started: the webhook does not cancel it.
+      markDeleting(a.accountId);
+      const hook = trackingPaddle();
+      expect((await sendPaddle(payment({ id: "evt_r14_f4", subscription: "sub_r14_f", customer: "ctm_r14_f", email: a.email,
+                                         offset: 3, update: true }), { paddleClient: hook })).status).toBe(200);
+      expect(hook.canceled).toEqual([]);
+      // Nor does the deletion; the entry stays hard_conflict.
+      const deleting = trackingPaddle();
+      expect((await call("/account", { method: "DELETE" }, a.token, { paddleClient: deleting })).status).toBe(200);
+      expect(deleting.canceled).toEqual([]);
+      expect(tombstone("sub_r14_f")).toBeNull();
+      expect(reasonOf("sub_r14_f")).toBe("hard_conflict");
+      // A later event naming the deleted account does not overwrite the reason.
+      expect((await sendPaddle(payment({ id: "evt_r14_f5", subscription: "sub_r14_f", customer: "ctm_r14_f", email: a.email,
+                                         claim: a.accountId, offset: 4, update: true }))).status).toBe(200);
+      expect(reasonOf("sub_r14_f")).toBe("hard_conflict");
+      // Nor the cron, even with an unconfirmed tombstone.
+      env.DB.prepare("INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at) VALUES ('sub_r14_f', ?, '', ?, NULL)")
+        .bind(a.accountId, now).run();
+      const cron = trackingPaddle();
+      await runScheduled(env, now + 60, { paddleClient: cron });
+      expect(cron.canceled).toEqual([]);
+      const tombstoned = trackingPaddle();
+      expect((await sendPaddle(payment({ id: "evt_r14_f6", subscription: "sub_r14_f", customer: "ctm_r14_f", email: a.email,
+                                         offset: 5, update: true }), { paddleClient: tombstoned })).status).toBe(200);
+      expect(tombstoned.canceled).toEqual([]);
+      expect(reasonOf("sub_r14_f")).toBe("hard_conflict");
+    });
+
+    it("a person's resolved_at lifts the freeze: the next event clears the entry, the portal and the deletion use the row", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const a = { ...(await login("r14-ra@example.com")), email: "r14-ra@example.com" };
+      const b = { ...(await login("r14-rb@example.com")), email: "r14-rb@example.com" };
+      await redeemedCheckout(a.token);
+      await redeemedCheckout(b.token);
+      expect((await sendPaddle(payment({ id: "evt_r14_r1", subscription: "sub_r14_r", customer: "ctm_r14_r", email: a.email, claim: a.accountId }))).status).toBe(200);
+      expect((await sendPaddle(payment({ id: "evt_r14_r2", subscription: "sub_r14_r", customer: "ctm_r14_r", email: b.email,
+                                         claim: b.accountId, offset: 1, update: true }))).status).toBe(200);
+      expect(reasonOf("sub_r14_r")).toBe("hard_conflict");
+      env.DB.prepare("UPDATE paddle_unattributed SET resolved_at = ? WHERE subscription_id = 'sub_r14_r'").bind(now).run();
+      expect((await sendPaddle(payment({ id: "evt_r14_r3", subscription: "sub_r14_r", customer: "ctm_r14_r", email: a.email,
+                                         offset: 2, update: true }))).status).toBe(200);
+      expect(reasonOf("sub_r14_r")).toBeUndefined();
+      const { portals, client } = portalClient();
+      expect((await call("/billing/portal", {}, a.token, { paddleClient: client })).status).toBe(200);
+      expect(portals).toEqual(["ctm_r14_r"]);
+      const deleting = trackingPaddle();
+      expect((await call("/account", { method: "DELETE" }, a.token, { paddleClient: deleting })).status).toBe(200);
+      expect(deleting.canceled).toEqual(["sub_r14_r"]);
+    });
   });
 });

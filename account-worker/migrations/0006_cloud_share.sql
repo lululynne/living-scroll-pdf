@@ -123,7 +123,8 @@ ALTER TABLE deleted_paddle_subscriptions ADD COLUMN cancel_confirmed_at INTEGER;
 -- Account deletion also moves its inferred subscription rows here.
 -- They are never canceled automatically: the webhook answers 200 and a person
 -- checks each row, then refunds or binds it. A later event for the same
--- subscription that resolves to an account removes the row.
+-- subscription that resolves to an account removes the row, except an open
+-- hard_conflict, which only a person closes.
 -- reason: why it waits (no_account, deleting_account_guess, account_deleted,
 -- account_missing, hard_conflict, ...).
 CREATE TABLE IF NOT EXISTS paddle_unattributed (
@@ -135,7 +136,11 @@ CREATE TABLE IF NOT EXISTS paddle_unattributed (
   first_seen_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL,
   event_id TEXT NOT NULL,
-  reason TEXT
+  reason TEXT,
+  -- reason = 'hard_conflict' with resolved_at NULL: two proofs name different
+  -- accounts. Until a person sets resolved_at, the subscription is never
+  -- canceled automatically and its customer id never opens the billing portal.
+  resolved_at INTEGER
 );
 
 -- How the account of a Paddle subscription row was established.
@@ -143,19 +148,11 @@ CREATE TABLE IF NOT EXISTS paddle_unattributed (
 -- Apple transaction. inferred: only a customer id or email match.
 -- Account deletion cancels only hard rows; inferred rows go to
 -- paddle_unattributed for a person to check.
--- Rows that predate this column default to inferred: nothing recorded proves
--- them. The backfill below makes a row hard only when a redeemed checkout
--- ticket of the same account and price exists and the customer ids do not
--- contradict (row or account has none, or they match).
+-- Rows that predate this column stay inferred: nothing recorded binds them to
+-- a subscription id (a checkout ticket names an account and a price, not a
+-- subscription), so none is backfilled to hard. Apple rows are hard: an
+-- Apple transaction proves its account.
 ALTER TABLE subscriptions ADD COLUMN attribution TEXT NOT NULL DEFAULT 'inferred'
   CHECK (attribution IN ('hard', 'inferred'));
 
-UPDATE subscriptions SET attribution = 'hard'
- WHERE source = 'apple'
-    OR (source = 'paddle' AND EXISTS (
-         SELECT 1 FROM checkout_tickets t JOIN accounts a ON a.id = t.account_id
-          WHERE t.account_id = subscriptions.account_id
-            AND t.price_id = subscriptions.price_id
-            AND t.used_at IS NOT NULL AND t.redeemed_source IS NOT NULL
-            AND (subscriptions.paddle_customer_id IS NULL OR a.paddle_customer_id IS NULL
-                 OR a.paddle_customer_id = subscriptions.paddle_customer_id)));
+UPDATE subscriptions SET attribution = 'hard' WHERE source = 'apple';

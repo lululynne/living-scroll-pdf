@@ -215,9 +215,14 @@ export async function cloudWritesFrozen(db: D1Database, accountId: string, now: 
  * the grace period is over, and stopping halfway would leave rows without files.
  */
 export async function releasePurgeClaim(db: D1Database, accountId: string): Promise<void> {
-  await db.prepare(`UPDATE cloud_accounts SET purge_claimed_at = NULL
+  await releasePurgeClaimStatement(db, accountId).run();
+}
+
+/** releasePurgeClaim as a statement, for a caller that writes in one batch. */
+export function releasePurgeClaimStatement(db: D1Database, accountId: string): D1PreparedStatement {
+  return db.prepare(`UPDATE cloud_accounts SET purge_claimed_at = NULL
      WHERE account_id = ? AND purge_claimed_at IS NOT NULL AND purge_started_at IS NULL`)
-    .bind(accountId).run();
+    .bind(accountId);
 }
 
 /** True once DELETE /account has started for this account. */

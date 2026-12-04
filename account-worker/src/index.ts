@@ -41,6 +41,7 @@ import {
   cloudRowDeletes,
   purgeAccountObjects,
   releasePurgeClaim,
+  releasePurgeClaimStatement,
   type MembershipSnapshot,
 } from "./cloud-common";
 import { PUBLIC_HEADERS, handleMcp, handleShareDoor } from "./share";
@@ -118,6 +119,8 @@ type SubscriptionRow = {
   occurred_at: number;
   event_id: string | null;
   attribution: "hard" | "inferred";
+  price_id: string | null;
+  updated_at: number;
 };
 
 type SessionContext = {
@@ -690,12 +693,16 @@ async function redeemCheckout(request: Request, env: Env, now: number, origin: s
 async function portal(request: Request, env: Env, now: number, origin: string, services: WorkerServices): Promise<Response> {
   const session = await requireSession(request, env, now, origin);
   if (session instanceof Response) return session;
+  // Only the customer id of a subscription proven to be this account's (hard)
+  // and not in an open ownership conflict: anything else may open another
+  // person's billing.
   const subscription = await env.DB.prepare(
     `SELECT paddle_customer_id FROM subscriptions
-      WHERE account_id = ? AND source = 'paddle' AND paddle_customer_id IS NOT NULL
+      WHERE account_id = ? AND source = 'paddle' AND attribution = 'hard' AND paddle_customer_id IS NOT NULL
+        AND NOT ${openHardConflictSql("subscriptions.id")}
       ORDER BY occurred_at DESC LIMIT 1`,
   ).bind(session.account.id).first<{ paddle_customer_id: string }>();
-  const customerId = subscription?.paddle_customer_id ?? session.account.paddle_customer_id;
+  const customerId = subscription?.paddle_customer_id;
   if (!customerId) return json({ error: "subscription_not_found" }, 409, origin);
   const client = services.paddleClient ?? new FetchPaddleClient(env.PADDLE_API_KEY || "", env.PADDLE_API_BASE || "https://api.paddle.com");
   try {
@@ -705,6 +712,50 @@ async function portal(request: Request, env: Env, now: number, origin: string, s
     return json({ error: "billing_unavailable" }, 502, origin);
   }
 }
+
+/** A subscription id with a hard_conflict entry no person has resolved yet: frozen. */
+function openHardConflictSql(subscriptionIdExpr: string): string {
+  return `EXISTS (SELECT 1 FROM paddle_unattributed
+                   WHERE subscription_id = ${subscriptionIdExpr}
+                     AND COALESCE(reason, '') = 'hard_conflict' AND resolved_at IS NULL)`;
+}
+
+async function openHardConflict(db: D1Database, subscriptionId: string): Promise<boolean> {
+  return (await db.prepare(`SELECT 1 AS open WHERE ${openHardConflictSql("?")}`).bind(subscriptionId).first()) !== null;
+}
+
+/**
+ * Conditions on what a webhook read before it decided. They are checked
+ * inside the write batch (see paddleWebhook); if any no longer holds, the
+ * whole batch is rolled back and the event answers 503 for Paddle to resend.
+ */
+class WriteGuard {
+  private readonly conditions: string[] = [];
+  readonly values: unknown[] = [];
+  /** sql uses anonymous `?` placeholders, bound in order from values. */
+  add(sql: string, ...values: unknown[]): this {
+    this.conditions.push(`(${sql})`);
+    this.values.push(...values);
+    return this;
+  }
+  sql(): string {
+    return this.conditions.length ? this.conditions.join(" AND ") : "1";
+  }
+}
+
+/**
+ * retry: answers 503 and has written nothing. write: every statement goes into
+ * one D1 batch with the event record, under the guard. done: a cancel path
+ * that had to write around its call to Paddle (cancelForDeletingAccount,
+ * cancelOrphanSubscription) and finished with 2xx.
+ */
+type PaddleOutcome =
+  | { kind: "retry" }
+  | { kind: "done" }
+  | { kind: "write"; statements: D1PreparedStatement[]; guard: WriteGuard };
+
+const STALE_GUARD = /NOT NULL constraint failed: webhook_events\.event_type/;
+const DUPLICATE_EVENT = /UNIQUE constraint failed: webhook_events\.event_id/;
 
 async function paddleWebhook(request: Request, env: Env, now: number, origin: string, services: WorkerServices): Promise<Response> {
   const raw = new Uint8Array(await request.arrayBuffer());
@@ -724,17 +775,54 @@ async function paddleWebhook(request: Request, env: Env, now: number, origin: st
   const existing = await env.DB.prepare("SELECT event_id FROM webhook_events WHERE event_id = ?").bind(id).first<{ event_id: string }>();
   if (existing) return json({ ok: true, duplicate: true }, 200, origin);
   const data = asRecord(event.data);
-  if (SUPPORTED_PADDLE_EVENTS.has(eventType)) {
-    const applied = await applyPaddleMembership(id, eventType, data, occurred, now, env, services);
-    if (!applied) return json({ error: "webhook_retry" }, 503, origin);
+  const outcome: PaddleOutcome = SUPPORTED_PADDLE_EVENTS.has(eventType)
+    ? await applyPaddleMembership(id, eventType, data, occurred, now, env, services)
+    : { kind: "write", statements: [], guard: new WriteGuard() };
+  if (outcome.kind === "retry") return json({ error: "webhook_retry" }, 503, origin);
+  if (outcome.kind === "done") {
+    const inserted = await env.DB.prepare(
+      "INSERT OR IGNORE INTO webhook_events (event_id, event_type, occurred_at, received_at) VALUES (?, ?, ?, ?)",
+    ).bind(id, eventType, occurred, now).run();
+    if ((inserted.meta.changes ?? 0) !== 1) return json({ ok: true, duplicate: true }, 200, origin);
+    return json({ ok: true }, 200, origin);
   }
-  const inserted = await env.DB.prepare(
-    "INSERT OR IGNORE INTO webhook_events (event_id, event_type, occurred_at, received_at) VALUES (?, ?, ?, ?)",
-  ).bind(id, eventType, occurred, now).run();
-  if ((inserted.meta.changes ?? 0) !== 1) return json({ ok: true, duplicate: true }, 200, origin);
+  // The event record goes first. Its event_type is NULL (a NOT NULL failure)
+  // when the guard no longer holds, and a D1 batch is one transaction, so a
+  // stale decision writes nothing at all; a concurrent copy of the same event
+  // fails on the primary key the same way.
+  const record = env.DB.prepare(
+    `INSERT INTO webhook_events (event_id, event_type, occurred_at, received_at)
+     SELECT ?, CASE WHEN ${outcome.guard.sql()} THEN ? ELSE NULL END, ?, ?`,
+  ).bind(id, ...outcome.guard.values, eventType, occurred, now);
+  try {
+    await env.DB.batch([record, ...outcome.statements]);
+  } catch (error) {
+    const message = String(error instanceof Error ? error.message : error);
+    if (DUPLICATE_EVENT.test(message)) return json({ ok: true, duplicate: true }, 200, origin);
+    if (STALE_GUARD.test(message)) {
+      console.warn(JSON.stringify({ kind: "paddle_state_changed", event_id: id, detail: JSON.stringify({ eventType }) }));
+      return json({ error: "webhook_retry" }, 503, origin);
+    }
+    throw error;
+  }
   return json({ ok: true }, 200, origin);
 }
 
+/** A 503 branch: logged to the console only, nothing is written. */
+function paddleRetry(eventID: string, kind: string, detail: Record<string, unknown>): PaddleOutcome {
+  console.warn(JSON.stringify({ kind, event_id: eventID || undefined, detail: JSON.stringify(detail) }));
+  return { kind: "retry" };
+}
+
+function cancelOutcome(ok: boolean): PaddleOutcome {
+  return ok ? { kind: "done" } : { kind: "retry" };
+}
+
+/**
+ * Decides what a Paddle event does, reading only; every write is returned as
+ * one batch (or, on the cancel paths, made around the call to Paddle). Any
+ * branch that answers 503 writes nothing.
+ */
 async function applyPaddleMembership(
   eventID: string,
   eventType: string,
@@ -743,59 +831,64 @@ async function applyPaddleMembership(
   now: number,
   env: Env,
   services: WorkerServices,
-): Promise<boolean> {
+): Promise<PaddleOutcome> {
+  const db = env.DB;
+  const statements: D1PreparedStatement[] = [];
+  const guard = new WriteGuard();
+  const write = (...more: D1PreparedStatement[]): PaddleOutcome => ({ kind: "write", statements: [...statements, ...more], guard });
   const priceId = firstPriceId(data);
   const subscriptionId = stringValue(data.subscription_id) || stringValue(data.id) || `transaction:${stringValue(data.id)}`;
+  const frozen = await openHardConflict(db, subscriptionId);
   // Cancels come first, from what ties the subscription to a deleted account:
   // its tombstone. Email fallback and the price check only follow, so neither can hand an old subscription to a new
   // account registered with the same email.
-  const deleted = await env.DB.prepare(
+  const deleted = await db.prepare(
     "SELECT account_id, cancel_confirmed_at FROM deleted_paddle_subscriptions WHERE subscription_id = ?",
   ).bind(subscriptionId).first<{ account_id: string; cancel_confirmed_at: number | null }>();
   if (deleted) {
+    if (frozen) {
+      // Ownership in open conflict: never canceled until a person resolves it.
+      return write(logStatement(db, eventID, "hard_conflict_frozen", JSON.stringify({ eventType, subscriptionId }), now));
+    }
     if (deleted.cancel_confirmed_at === null) {
       // The account is gone but Paddle never confirmed this cancel: try again.
-      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, deleted.account_id, now);
+      return cancelOutcome(await cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, deleted.account_id, now));
     }
     if (eventKeepsBilling(eventType, data)) {
-      return recheckConfirmedTombstone(env, services, eventID, eventType, data, subscriptionId, deleted.account_id, now);
+      return cancelOutcome(await recheckConfirmedTombstone(env, services, eventID, eventType, data, subscriptionId, deleted.account_id, now));
     }
-    await logWebhook(env.DB, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now);
-    return true;
+    return write(logStatement(db, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now));
   }
   const plan = planForPrice(env, priceId);
   if (!plan) {
-    await logWebhook(env.DB, eventID, "unknown_price", JSON.stringify({ eventType, priceId }), now);
-    return true;
+    return write(logStatement(db, eventID, "unknown_price", JSON.stringify({ eventType, priceId }), now));
   }
-  const existingSubscription = await env.DB.prepare(
-    `SELECT id, account_id, paddle_customer_id, status, current_period_ends_at, occurred_at, event_id, attribution
+  const existingSubscription = await db.prepare(
+    `SELECT id, account_id, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, event_id, attribution, updated_at
        FROM subscriptions WHERE id = ? AND source = 'paddle'`,
   ).bind(subscriptionId).first<SubscriptionRow>();
   const claimed = customAccountId(data);
-  if (claimed && !existingSubscription && !(await accountById(env.DB, claimed))) {
+  const unattributed = (reason: string, customerId: string | null, email: string | null): PaddleOutcome =>
+    write(...unattributedStatements(db, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, reason));
+  if (claimed && !existingSubscription && !(await accountById(db, claimed))) {
     // custom_data names an account that does not exist. custom_data comes from
     // the browser and the deleted account's tickets are gone, so this proves
     // nothing: never canceled, never handed to another account by email; it
     // waits for a person.
-    return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerIdOf(data), emailOf(data), priceId, now,
-                              "claimed_account_missing");
+    return unattributed("claimed_account_missing", customerIdOf(data), emailOf(data));
   }
   const customerId = customerIdOf(data);
   let email = emailOf(data);
   if (!email && customerId) {
     const client = services.paddleClient ?? new FetchPaddleClient(env.PADDLE_API_KEY || "", env.PADDLE_API_BASE || "https://api.paddle.com");
     try { email = await client.getCustomerEmail(customerId); } catch (error) {
-      await logWebhook(env.DB, eventID, "customer_lookup_failed", JSON.stringify({ error: String(error) }), now);
+      statements.push(logStatement(db, eventID, "customer_lookup_failed", JSON.stringify({ error: String(error) }), now));
     }
   }
-  const verifiedCustomAccountId = await verifiedCheckoutAccountId(env.DB, customAccountId(data), priceId ?? "");
-  const owner = await paddleAccountOwner(env.DB, existingSubscription?.account_id ?? null,
-                                         verifiedCustomAccountId, customerId, email);
+  const verifiedCustomAccountId = await verifiedCheckoutAccountId(db, customAccountId(data), priceId ?? "");
+  const owner = await paddleAccountOwner(db, existingSubscription, verifiedCustomAccountId, customerId, email);
   if (owner.kind === "conflict") {
-    await logWebhook(env.DB, eventID, "customer_owner_conflict",
-                     JSON.stringify({ eventType, subscriptionId, customerId, reason: owner.reason }), now);
-    return false;
+    return paddleRetry(eventID, "customer_owner_conflict", { eventType, subscriptionId, customerId, reason: owner.reason });
   }
   const account = owner.kind === "account" ? owner.account : null;
   if (!account) {
@@ -805,28 +898,19 @@ async function applyPaddleMembership(
     // is only a guess that it is an orphan, so it is never canceled: it is
     // recorded for a person to check (refund or bind) and answers 200.
     // Without an email (customer lookup failed) nothing is known yet: 503.
-    if (!existingSubscription && !claimed && email && !(await accountEmailTaken(env.DB, email))
-        && !(customerId && (await customerAccountIds(env.DB, customerId)).length > 0)) {
-      return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "no_account");
+    if (!existingSubscription && !claimed && email && !(await accountEmailTaken(db, email))
+        && !(customerId && (await customerAccountIds(db, customerId)).length > 0)) {
+      return unattributed("no_account", customerId, email);
     }
-    await logWebhook(env.DB, eventID, "account_not_found", JSON.stringify({ eventType, email, subscriptionId }), now);
-    return false;
+    return paddleRetry(eventID, "account_not_found", { eventType, subscriptionId });
   }
   const endsAt = periodEndsAt(data);
-  if (!endsAt) {
-    await logWebhook(env.DB, eventID, "missing_billing_period", JSON.stringify({ eventType }), now);
-    return false;
-  }
+  if (!endsAt) return paddleRetry(eventID, "missing_billing_period", { eventType });
   const endSeconds = Math.floor(Date.parse(endsAt) / 1000);
-  if (!Number.isFinite(endSeconds)) {
-    await logWebhook(env.DB, eventID, "invalid_billing_period", JSON.stringify({ eventType, endsAt }), now);
-    return false;
-  }
+  if (!Number.isFinite(endSeconds)) return paddleRetry(eventID, "invalid_billing_period", { eventType, endsAt });
   // A customer id is recorded on this account (account row or subscription
-  // row) only when no other existing account owns it. A subscription row takes
-  // a new non-empty customer id no other account owns (Paddle can move a
-  // subscription to another customer); a missing or contested one keeps the old.
-  const customerOwners = customerId ? await customerAccountIds(env.DB, customerId) : [];
+  // row) only when no other existing account owns it.
+  const customerOwners = customerId ? await customerAccountIds(db, customerId) : [];
   const customerFree = !!customerId && customerOwners.every((id) => id === account.id);
   const recordedCustomer = customerFree ? customerId : null;
   // Hard: a redeemed ticket names this account, or the subscription row was
@@ -838,19 +922,22 @@ async function applyPaddleMembership(
       && existingSubscription.account_id !== verifiedCustomAccountId) {
     // Two proofs name different accounts: the recorded owner stays, nothing is
     // granted or canceled, a person decides.
-    return recordHardConflict(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now,
-                              existingSubscription.account_id, verifiedCustomAccountId);
+    logHardConflict(eventID, subscriptionId, existingSubscription.account_id, verifiedCustomAccountId);
+    return unattributed("hard_conflict", customerId, email);
   }
-  if (await accountDeleting(env.DB, account.id)) {
+  if (await accountDeleting(db, account.id)) {
     // Canceled only when the subscription is proven to be this account's
-    // (hard). Inferred, it is recorded for a person.
-    if (!hard) {
-      return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "deleting_account_guess");
+    // (hard) and its ownership is not in open conflict. Otherwise it is
+    // recorded for a person.
+    if (!hard) return unattributed("deleting_account_guess", customerId, email);
+    if (frozen) {
+      return write(logStatement(db, eventID, "hard_conflict_frozen", JSON.stringify({ eventType, subscriptionId }), now));
     }
-    return cancelForDeletingAccount(env, services, eventID, eventType, data, account, subscriptionId, priceId, recordedCustomer,
-                                    endsAt, endSeconds, occurred, now);
+    return cancelOutcome(await cancelForDeletingAccount(env, services, eventID, eventType, data, account, subscriptionId, priceId,
+                                                        hard ? recordedCustomer : null, endsAt, occurred, now));
   }
-  const sameSubscription = existingSubscription?.id === subscriptionId;
+  const existing = existingSubscription;
+  const sameSubscription = existing?.id === subscriptionId;
   const endingEvent = eventType === "subscription.canceled" || eventType === "subscription.paused"
     || eventType === "subscription.past_due" || endSeconds <= now;
   const priorEndSeconds = account.member_until ? Math.floor(Date.parse(account.member_until) / 1000) : 0;
@@ -859,129 +946,106 @@ async function applyPaddleMembership(
   const member = effectiveEndSeconds > now;
   const isTransactionEvent = eventType.startsWith("transaction.");
   const status = isTransactionEvent
-    ? existingSubscription?.status ?? "active"
+    ? existing?.status ?? "active"
     : stringValue(data.status)
       || (eventType.startsWith("subscription.") ? eventType.slice("subscription.".length) : "")
       || "completed";
-  const customer = customerId ? recordedCustomer : account.paddle_customer_id;
+  // The row as it will be. Status, price and period follow the newest event.
+  // The owner does not depend on event order: a hard owner never changes,
+  // hard evidence upgrades an inferred row (even from an event older than the
+  // row), and an inferred row keeps its owner otherwise.
+  const newer = !existing || occurred > existing.occurred_at
+    || (occurred === existing.occurred_at && eventID > (existing.event_id ?? ""));
+  const upgrading = hard && existing?.attribution === "inferred";
+  const rowAccount = existing && existing.attribution === "hard" ? existing.account_id
+    : !existing || hard ? account.id : existing.account_id;
+  const rowAttribution = existing?.attribution === "hard" || hard ? "hard" : "inferred";
+  // A hard row's customer id is portal access: it comes only from an event
+  // that is itself hard evidence for that same account. A row upgraded from
+  // inferred drops the customer id inferred events gave it.
+  let rowCustomer: string | null;
+  if (rowAttribution === "hard") {
+    const proof = hard && rowAccount === account.id;
+    if (!existing || upgrading) rowCustomer = proof ? recordedCustomer : null;
+    else rowCustomer = proof && newer && recordedCustomer ? recordedCustomer : existing.paddle_customer_id;
+  } else if (!existing) {
+    rowCustomer = customerId ? recordedCustomer : account.paddle_customer_id;
+  } else {
+    rowCustomer = newer ? recordedCustomer ?? existing.paddle_customer_id : existing.paddle_customer_id;
+  }
   const accountCustomer = recordedCustomer && (!account.paddle_customer_id || verifiedCustomAccountId === account.id)
     ? recordedCustomer
     : null;
-  // An inferred row is written only while the account is not deleting, and
-  // only while the account exists, in the same statement: a deletion marked
-  // after the check above then finds no row to cancel, and this event waits
-  // for a person instead.
-  // Status, price and period follow the newest event. The owner does not
-  // depend on event order: a hard owner never changes, hard evidence upgrades
-  // an inferred row (even from an event older than the row), and inferred
-  // evidence moves only an inferred row, and only when newer.
-  const newer = `(excluded.occurred_at > subscriptions.occurred_at
-            OR (excluded.occurred_at = subscriptions.occurred_at
-                AND excluded.event_id > COALESCE(subscriptions.event_id, '')))`;
-  const statusUpdate = isTransactionEvent
-    ? "status = subscriptions.status"
-    : `status = CASE WHEN ${newer} THEN excluded.status ELSE subscriptions.status END`;
-  let subscriptionWrite: D1Result;
-  try {
-    subscriptionWrite = await env.DB.prepare(
+  // What this decision was read from. Checked again inside the batch.
+  guard.add("EXISTS (SELECT 1 FROM accounts WHERE id = ?)", account.id)
+    .add(`NOT ${accountDeletingSql("?")}`, account.id)
+    .add("NOT EXISTS (SELECT 1 FROM deleted_paddle_subscriptions WHERE subscription_id = ?)", subscriptionId);
+  if (existing) {
+    guard.add(
+      `EXISTS (SELECT 1 FROM subscriptions WHERE id = ? AND source = 'paddle' AND account_id = ? AND attribution = ?
+                  AND paddle_customer_id IS ? AND price_id IS ? AND status IS ? AND current_period_ends_at IS ?
+                  AND occurred_at IS ? AND event_id IS ? AND updated_at IS ?)`,
+      existing.id, existing.account_id, existing.attribution, existing.paddle_customer_id, existing.price_id, existing.status,
+      existing.current_period_ends_at, existing.occurred_at, existing.event_id, existing.updated_at,
+    );
+  } else {
+    guard.add("NOT EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)", subscriptionId);
+  }
+  if (recordedCustomer) {
+    guard.add(
+      `NOT EXISTS (SELECT 1 FROM accounts WHERE paddle_customer_id = ? AND id <> ?)
+       AND NOT EXISTS (SELECT 1 FROM subscriptions s JOIN accounts a ON a.id = s.account_id
+                        WHERE s.source = 'paddle' AND s.paddle_customer_id = ? AND s.account_id <> ?)`,
+      recordedCustomer, account.id, recordedCustomer, account.id,
+    );
+  }
+  const keep = <T>(fresh: T, old: T | undefined): T => (newer || old === undefined ? fresh : old);
+  statements.push(
+    db.prepare(
       `INSERT INTO subscriptions
         (id, account_id, source, original_transaction_id, paddle_customer_id, price_id, status,
          current_period_ends_at, occurred_at, updated_at, event_id, attribution)
-       SELECT ?1, ?2, 'paddle', NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11
-        WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?2)
-          AND (?11 = 'hard' OR NOT ${accountDeletingSql("?2")})
+       VALUES (?1, ?2, 'paddle', NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
        ON CONFLICT(id) DO UPDATE SET
-         account_id = CASE
-           WHEN subscriptions.attribution = 'hard' THEN subscriptions.account_id
-           WHEN excluded.attribution = 'hard' THEN excluded.account_id
-           WHEN ${newer} THEN excluded.account_id
-           ELSE subscriptions.account_id END,
-         attribution = CASE
-           WHEN subscriptions.attribution = 'hard' OR excluded.attribution = 'hard' THEN 'hard'
-           ELSE 'inferred' END,
-         paddle_customer_id = CASE WHEN ${newer} THEN COALESCE(?10, subscriptions.paddle_customer_id)
-                                   ELSE subscriptions.paddle_customer_id END,
-         price_id = CASE WHEN ${newer} THEN excluded.price_id ELSE subscriptions.price_id END,
-         ${statusUpdate},
-         current_period_ends_at = CASE WHEN ${newer} THEN excluded.current_period_ends_at
-                                       ELSE subscriptions.current_period_ends_at END,
-         updated_at = excluded.updated_at,
-         event_id = CASE WHEN ${newer} THEN excluded.event_id ELSE subscriptions.event_id END,
-         occurred_at = CASE WHEN ${newer} THEN excluded.occurred_at ELSE subscriptions.occurred_at END`,
-    ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID, recordedCustomer,
-      hard ? "hard" : "inferred").run();
-  } catch (error) {
-    if (!isForeignKeyError(error)) throw error;
-    return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "account_missing");
-  }
-  if (!hard && (subscriptionWrite.meta.changes ?? 0) === 0 && (await accountDeleting(env.DB, account.id))) {
-    return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "deleting_account_guess");
-  }
-  const written = await env.DB.prepare("SELECT account_id, attribution FROM subscriptions WHERE id = ?")
-    .bind(subscriptionId).first<{ account_id: string; attribution: string }>();
-  if (!written) {
-    // The account was gone before the write, or was deleted (its rows with
-    // it) right after. A deletion that saw the row already tombstoned or
-    // queued it; otherwise a person checks it.
-    const tomb = await env.DB.prepare("SELECT 1 AS present FROM deleted_paddle_subscriptions WHERE subscription_id = ?")
-      .bind(subscriptionId).first();
-    if (tomb) {
-      await logWebhook(env.DB, eventID, "deleted_subscription", JSON.stringify({ eventType, subscriptionId }), now);
-      return true;
-    }
-    if (await env.DB.prepare("SELECT 1 AS present FROM paddle_unattributed WHERE subscription_id = ?").bind(subscriptionId).first()) {
-      await logWebhook(env.DB, eventID, "paddle_unattributed", JSON.stringify({ eventType, subscriptionId, reason: "account_missing" }), now);
-      return true;
-    }
-    return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "account_missing");
-  }
-  if (written.account_id !== account.id) {
-    if (hard && written.attribution === "hard") {
-      return recordHardConflict(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now,
-                                written.account_id, account.id);
-    }
-    // Another event took the row between this event's read and its write;
-    // the retry resolves the owner from the row.
-    await logWebhook(env.DB, eventID, "subscription_owner_changed",
-                     JSON.stringify({ eventType, subscriptionId, owner: written.account_id }), now);
-    return false;
-  }
-  const accountUpdate = await env.DB.prepare(
-    `UPDATE accounts
-        SET plan = ?, member_until = ?, membership_verified_at = ?, membership_event_at = ?, membership_event_id = ?,
-            paddle_customer_id = COALESCE(?, paddle_customer_id), updated_at = ?
-      WHERE id = ? AND (
-        membership_event_at IS NULL OR membership_event_at < ?
-        OR (membership_event_at = ? AND COALESCE(membership_event_id, '') < ?)
-      )`,
-  ).bind(member ? "member" : "free", effectiveEndsAt, now, occurred, eventID, accountCustomer, now,
-    account.id, occurred, occurred, eventID).run();
-  // Only while the row is still this account's: a deletion that moved it to
-  // paddle_unattributed after the write above keeps its entry.
-  await env.DB.prepare(
-    `DELETE FROM paddle_unattributed WHERE subscription_id = ?1
-        AND EXISTS (SELECT 1 FROM subscriptions WHERE id = ?1 AND account_id = ?2)`,
-  ).bind(subscriptionId, account.id).run();
-  await env.DB.prepare(
-    `INSERT INTO entitlements (
-       account_id, platform, environment, source, plan, member_until, will_renew,
-       original_transaction_id, event_at, event_id, updated_at
-     ) SELECT ?1, 'desktop', '', 'paddle', ?2, ?3, ?4, NULL, ?5, ?6, ?7
-        WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1)
-     ON CONFLICT(account_id, platform, environment) DO UPDATE SET
-       source = excluded.source,
-       plan = excluded.plan,
-       member_until = excluded.member_until,
-       will_renew = excluded.will_renew,
-       event_at = excluded.event_at,
-       event_id = excluded.event_id,
-       updated_at = excluded.updated_at
-     WHERE entitlements.event_at IS NULL
-        OR entitlements.event_at < excluded.event_at
-        OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
-  ).bind(account.id, member ? "member" : "free", effectiveEndsAt, paddleWillRenew(status), occurred, eventID, now).run();
-  if (member) await releasePurgeClaim(env.DB, account.id);
-  return true;
+         account_id = excluded.account_id, paddle_customer_id = excluded.paddle_customer_id,
+         price_id = excluded.price_id, status = excluded.status,
+         current_period_ends_at = excluded.current_period_ends_at, occurred_at = excluded.occurred_at,
+         updated_at = excluded.updated_at, event_id = excluded.event_id, attribution = excluded.attribution`,
+    ).bind(subscriptionId, rowAccount, rowCustomer,
+      keep(priceId, existing?.price_id), keep(status, existing?.status),
+      keep(endsAt, existing?.current_period_ends_at), keep(occurred, existing?.occurred_at),
+      now, keep<string | null>(eventID, existing?.event_id), rowAttribution),
+    db.prepare(
+      `UPDATE accounts
+          SET plan = ?, member_until = ?, membership_verified_at = ?, membership_event_at = ?, membership_event_id = ?,
+              paddle_customer_id = COALESCE(?, paddle_customer_id), updated_at = ?
+        WHERE id = ? AND (
+          membership_event_at IS NULL OR membership_event_at < ?
+          OR (membership_event_at = ? AND COALESCE(membership_event_id, '') < ?)
+        )`,
+    ).bind(member ? "member" : "free", effectiveEndsAt, now, occurred, eventID, accountCustomer, now,
+      account.id, occurred, occurred, eventID),
+    clearUnattributedStatement(db, subscriptionId),
+    db.prepare(
+      `INSERT INTO entitlements (
+         account_id, platform, environment, source, plan, member_until, will_renew,
+         original_transaction_id, event_at, event_id, updated_at
+       ) VALUES (?1, 'desktop', '', 'paddle', ?2, ?3, ?4, NULL, ?5, ?6, ?7)
+       ON CONFLICT(account_id, platform, environment) DO UPDATE SET
+         source = excluded.source,
+         plan = excluded.plan,
+         member_until = excluded.member_until,
+         will_renew = excluded.will_renew,
+         event_at = excluded.event_at,
+         event_id = excluded.event_id,
+         updated_at = excluded.updated_at
+       WHERE entitlements.event_at IS NULL
+          OR entitlements.event_at < excluded.event_at
+          OR (entitlements.event_at = excluded.event_at AND COALESCE(entitlements.event_id, '') < excluded.event_id)`,
+    ).bind(account.id, member ? "member" : "free", effectiveEndsAt, paddleWillRenew(status), occurred, eventID, now),
+  );
+  if (member) statements.push(releasePurgeClaimStatement(db, account.id));
+  return write();
 }
 
 function paddleClientFor(env: Env, services: WorkerServices): PaddleClient {
@@ -1005,7 +1069,6 @@ async function cancelForDeletingAccount(
   priceId: string | null,
   customerId: string | null,
   endsAt: string,
-  endSeconds: number,
   occurred: number,
   now: number,
 ): Promise<boolean> {
@@ -1029,7 +1092,7 @@ async function cancelForDeletingAccount(
                                        THEN subscriptions.current_period_ends_at ELSE excluded.current_period_ends_at END,
          updated_at = excluded.updated_at,
          attribution = 'hard'`,
-    ).bind(subscriptionId, account.id, customerId ?? (eventCustomerMissing(data) ? account.paddle_customer_id : null),
+    ).bind(subscriptionId, account.id, customerId,
       priceId, status, endsAt, occurred, now, eventID, customerId).run();
   } catch (error) {
     if (!isForeignKeyError(error)) throw error;
@@ -1043,11 +1106,11 @@ async function cancelForDeletingAccount(
     return recordHardConflict(env.DB, eventID, eventType, data, subscriptionId, customerId, emailOf(data), priceId, now,
                               written.account_id, account.id);
   }
-  await clearUnattributed(env.DB, subscriptionId);
+  await clearUnattributedStatement(env.DB, subscriptionId).run();
   // Only Paddle's cancel answer (or its live read) confirms; the event's own
   // scheduled_change may be older than a later undo.
   try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
-    await logWebhook(env.DB, eventID, "deleting_account_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
+    paddleRetry(eventID, "deleting_account_cancel_failed", { eventType, subscriptionId, error: String(error) });
     return false;
   }
   await writePaddleTombstones(env.DB, account.id, account.email, [subscriptionId], now, true);
@@ -1087,7 +1150,7 @@ async function recheckConfirmedTombstone(
   try {
     settled = client.cancelSettled ? await client.cancelSettled(subscriptionId) : false;
   } catch (error) {
-    await logWebhook(env.DB, eventID, "deleted_subscription_recheck_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
+    paddleRetry(eventID, "deleted_subscription_recheck_failed", { eventType, subscriptionId, error: String(error) });
     return false;
   }
   if (settled) {
@@ -1116,11 +1179,6 @@ async function customerAccountIds(db: D1Database, customerId: string): Promise<s
   return rows.map((row) => row.account_id);
 }
 
-/** The event names no Paddle customer id at all. */
-function eventCustomerMissing(data: Record<string, unknown>): boolean {
-  return !customerIdOf(data);
-}
-
 type PaddleOwner =
   | { kind: "account"; account: AccountRow; via: "subscription" | "ticket" | "customer" | "email" }
   | { kind: "conflict"; reason: string }
@@ -1128,27 +1186,33 @@ type PaddleOwner =
 
 /**
  * The account a Paddle event belongs to, in this order, first match wins:
- * 1. the account of the local subscription row;
- * 2. the account a redeemed checkout ticket names (existing);
- * 3. the one existing account the customer id is bound to (bound to several: conflict);
- * 4. only when the customer id is bound to no account: the account under the
+ * 1. the account of a hard local subscription row;
+ * 2. the account a redeemed checkout ticket names (existing): it outranks an
+ *    inferred row, whichever account that row names;
+ * 3. the account of an inferred local subscription row;
+ * 4. the one existing account the customer id is bound to (bound to several: conflict);
+ * 5. only when the customer id is bound to no account: the account under the
  *    email, unless it is bound to another customer id (conflict).
  * A conflict answers 503 and records nothing.
  */
 async function paddleAccountOwner(
   db: D1Database,
-  subscriptionAccountID: string | null,
+  subscription: { account_id: string; attribution: "hard" | "inferred" } | null,
   verifiedCustomAccountID: string | null,
   customerId: string | null,
   email: string | null,
 ): Promise<PaddleOwner> {
-  if (subscriptionAccountID) {
-    const bySubscription = await accountById(db, subscriptionAccountID);
+  if (subscription?.attribution === "hard") {
+    const bySubscription = await accountById(db, subscription.account_id);
     if (bySubscription) return { kind: "account", account: bySubscription, via: "subscription" };
   }
   if (verifiedCustomAccountID) {
     const byTicket = await accountById(db, verifiedCustomAccountID);
     if (byTicket) return { kind: "account", account: byTicket, via: "ticket" };
+  }
+  if (subscription) {
+    const bySubscription = await accountById(db, subscription.account_id);
+    if (bySubscription) return { kind: "account", account: bySubscription, via: "subscription" };
   }
   if (customerId) {
     const ids = await customerAccountIds(db, customerId);
@@ -1173,11 +1237,61 @@ async function paddleAccountOwner(
 }
 
 /**
- * A Paddle subscription of this product that only a customer id or email guess
- * ties to no account (or to an account in deleting). It is never canceled
- * automatically: the row waits for a person, the event answers 200 so Paddle
- * stops resending, and the log line carries no personal data.
+ * On an existing paddle_unattributed entry: an open hard_conflict keeps its
+ * reason (only a person closes it, by setting resolved_at); a new hard_conflict
+ * reopens a resolved one.
  */
+const UNATTRIBUTED_REASON_UPDATE = `reason = CASE
+           WHEN COALESCE(paddle_unattributed.reason, '') = 'hard_conflict' AND paddle_unattributed.resolved_at IS NULL
+             THEN paddle_unattributed.reason
+           ELSE excluded.reason END,
+         resolved_at = CASE WHEN excluded.reason = 'hard_conflict' THEN NULL ELSE paddle_unattributed.resolved_at END`;
+
+function logStatement(db: D1Database, eventIdValue: string, kind: string, detail: string, now: number): D1PreparedStatement {
+  console.warn(JSON.stringify({ kind, event_id: eventIdValue || undefined, detail }));
+  return db.prepare("INSERT INTO webhook_logs (id, event_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(crypto.randomUUID(), eventIdValue || null, kind, detail, now);
+}
+
+/**
+ * A Paddle subscription of this product that only a customer id or email guess
+ * ties to no account (or to an account in deleting), or whose ownership is in
+ * conflict. It is never canceled automatically: the row waits for a person,
+ * the event answers 200 so Paddle stops resending, and the log line carries
+ * no personal data.
+ */
+function unattributedStatements(
+  db: D1Database,
+  eventID: string,
+  eventType: string,
+  data: Record<string, unknown>,
+  subscriptionId: string,
+  customerId: string | null,
+  email: string | null,
+  priceId: string | null,
+  now: number,
+  reason: string,
+): D1PreparedStatement[] {
+  const status = stringValue(data.status) || null;
+  return [
+    db.prepare(
+      `INSERT INTO paddle_unattributed
+         (subscription_id, customer_id, email, price_id, status, first_seen_at, last_seen_at, event_id, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(subscription_id) DO UPDATE SET
+         customer_id = COALESCE(excluded.customer_id, paddle_unattributed.customer_id),
+         email = COALESCE(excluded.email, paddle_unattributed.email),
+         price_id = COALESCE(excluded.price_id, paddle_unattributed.price_id),
+         status = COALESCE(excluded.status, paddle_unattributed.status),
+         last_seen_at = excluded.last_seen_at,
+         event_id = excluded.event_id,
+         ${UNATTRIBUTED_REASON_UPDATE}`,
+    ).bind(subscriptionId, customerId, email, priceId, status, now, now, eventID, reason),
+    logStatement(db, eventID, "paddle_unattributed", JSON.stringify({ eventType, subscriptionId, reason }), now),
+  ];
+}
+
+/** unattributedStatements, written at once (cancel paths). */
 async function recordUnattributed(
   db: D1Database,
   eventID: string,
@@ -1190,27 +1304,25 @@ async function recordUnattributed(
   now: number,
   reason: string,
 ): Promise<boolean> {
-  const status = stringValue(data.status) || null;
-  await db.prepare(
-    `INSERT INTO paddle_unattributed
-       (subscription_id, customer_id, email, price_id, status, first_seen_at, last_seen_at, event_id, reason)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(subscription_id) DO UPDATE SET
-       customer_id = COALESCE(excluded.customer_id, paddle_unattributed.customer_id),
-       email = COALESCE(excluded.email, paddle_unattributed.email),
-       price_id = COALESCE(excluded.price_id, paddle_unattributed.price_id),
-       status = COALESCE(excluded.status, paddle_unattributed.status),
-       last_seen_at = excluded.last_seen_at,
-       event_id = excluded.event_id,
-       reason = excluded.reason`,
-  ).bind(subscriptionId, customerId, email, priceId, status, now, now, eventID, reason).run();
-  await logWebhook(db, eventID, "paddle_unattributed", JSON.stringify({ eventType, subscriptionId, reason }), now);
+  await db.batch(unattributedStatements(db, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, reason));
   return true;
 }
 
-/** The subscription now has an account (or a proven deleted one): no longer waiting for a person. */
-async function clearUnattributed(db: D1Database, subscriptionId: string): Promise<void> {
-  await db.prepare("DELETE FROM paddle_unattributed WHERE subscription_id = ?").bind(subscriptionId).run();
+/**
+ * The subscription now has an account (or a proven deleted one): no longer
+ * waiting for a person. An open hard_conflict entry stays: only a person
+ * closes it.
+ */
+function clearUnattributedStatement(db: D1Database, subscriptionId: string): D1PreparedStatement {
+  return db.prepare(
+    `DELETE FROM paddle_unattributed WHERE subscription_id = ?
+        AND NOT (COALESCE(reason, '') = 'hard_conflict' AND resolved_at IS NULL)`,
+  ).bind(subscriptionId);
+}
+
+function logHardConflict(eventID: string, subscriptionId: string, recordedAccountId: string, claimedAccountId: string): void {
+  console.error(JSON.stringify({ kind: "paddle_hard_conflict", event_id: eventID, subscriptionId,
+                                 recorded: recordedAccountId, claimed: claimedAccountId }));
 }
 
 /**
@@ -1230,8 +1342,7 @@ async function recordHardConflict(
   recordedAccountId: string,
   claimedAccountId: string,
 ): Promise<boolean> {
-  console.error(JSON.stringify({ kind: "paddle_hard_conflict", event_id: eventID, subscriptionId,
-                                 recorded: recordedAccountId, claimed: claimedAccountId }));
+  logHardConflict(eventID, subscriptionId, recordedAccountId, claimedAccountId);
   return recordUnattributed(db, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "hard_conflict");
 }
 
@@ -1268,13 +1379,13 @@ async function cancelOrphanSubscription(
     await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, false);
   }
   try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
-    await logWebhook(env.DB, eventID, "orphan_subscription_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
+    paddleRetry(eventID, "orphan_subscription_cancel_failed", { eventType, subscriptionId, error: String(error) });
     return false;
   }
   if (realSubscriptionId(eventType, data) === subscriptionId) {
     await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, true);
   }
-  await clearUnattributed(env.DB, subscriptionId);
+  await clearUnattributedStatement(env.DB, subscriptionId).run();
   await logWebhook(env.DB, eventID, "orphan_subscription_canceled", JSON.stringify({ eventType, subscriptionId }), now);
   return true;
 }
@@ -1319,6 +1430,7 @@ async function cancelOpenPaddleSubscriptions(
   const rows = (await db.prepare(
     `SELECT id, status FROM subscriptions
       WHERE account_id = ? AND source = 'paddle' AND attribution = 'hard'
+        AND NOT ${openHardConflictSql("subscriptions.id")}
         AND id NOT IN (SELECT subscription_id FROM deleted_paddle_subscriptions WHERE cancel_confirmed_at IS NOT NULL)`,
   ).bind(accountId).all<{ id: string; status: string }>()).results;
   const confirmed: string[] = [];
@@ -1450,10 +1562,12 @@ async function finishAccountDeletion(
     `INSERT INTO deleted_paddle_subscriptions (subscription_id, account_id, email, deleted_at, cancel_confirmed_at)
      SELECT id, account_id, ?2, ?3, CASE WHEN status = 'canceled' THEN ?3 ELSE NULL END
        FROM subscriptions WHERE account_id = ?1 AND source = 'paddle' AND attribution = 'hard'
+        AND NOT ${openHardConflictSql("subscriptions.id")}
      ${TOMBSTONE_CONFLICT}`,
   ).bind(accountId, email ?? "", now),
     // Inferred rows are never canceled: they wait for a person, with the
-    // customer id and price they carried. The deletion is not held up.
+    // customer id and price they carried. The deletion is not held up. A hard
+    // row in open conflict keeps its hard_conflict entry and is not canceled.
     db.prepare(
       `INSERT INTO paddle_unattributed
          (subscription_id, customer_id, email, price_id, status, first_seen_at, last_seen_at, event_id, reason)
@@ -1464,7 +1578,7 @@ async function finishAccountDeletion(
          price_id = COALESCE(excluded.price_id, paddle_unattributed.price_id),
          status = COALESCE(excluded.status, paddle_unattributed.status),
          last_seen_at = excluded.last_seen_at,
-         reason = excluded.reason`,
+         ${UNATTRIBUTED_REASON_UPDATE}`,
     ).bind(accountId, now)];
   const appleSubscriptionActive = iosRows.some((row) => row.plan === "member" && (untilSeconds(row.member_until) ?? 0) > now);
   const appleTombstones = iosRows.flatMap((row) => row.original_transaction_id ? [db.prepare(
@@ -1507,7 +1621,8 @@ async function cancelUnconfirmedTombstones(
   db: D1Database, client: PaddleClient, now: number,
 ): Promise<{ confirmed: number; failed: number }> {
   const rows = (await db.prepare(
-    `SELECT subscription_id FROM deleted_paddle_subscriptions WHERE cancel_confirmed_at IS NULL
+    `SELECT subscription_id FROM deleted_paddle_subscriptions
+      WHERE cancel_confirmed_at IS NULL AND NOT ${openHardConflictSql("deleted_paddle_subscriptions.subscription_id")}
       ORDER BY deleted_at, subscription_id LIMIT ?`,
   ).bind(TOMBSTONE_SWEEP_PAGE).all<{ subscription_id: string }>()).results;
   let confirmed = 0;
@@ -1523,7 +1638,7 @@ async function cancelUnconfirmedTombstones(
     await db.prepare(
       "UPDATE deleted_paddle_subscriptions SET cancel_confirmed_at = ? WHERE subscription_id = ? AND cancel_confirmed_at IS NULL",
     ).bind(now, subscriptionId).run();
-    await db.prepare("DELETE FROM paddle_unattributed WHERE subscription_id = ?").bind(subscriptionId).run();
+    await clearUnattributedStatement(db, subscriptionId).run();
     confirmed += 1;
   }
   return { confirmed, failed };
