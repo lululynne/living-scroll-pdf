@@ -9,9 +9,25 @@ export type PaddleCheckout = {
   customData: Record<string, string>;
 };
 
+/** A subscription as Paddle reports it right now. scheduledChange: scheduled_change.action, or null. */
+export type PaddleSubscriptionState = { id: string; status: string; scheduledChange: string | null };
+
+/** Filter for listSubscriptions: by customer ids or by subscription ids. */
+export type PaddleSubscriptionFilter = { customerIds: string[] } | { subscriptionIds: string[] };
+
+/** Statuses under which a Paddle subscription can still bill. */
+export const PADDLE_BILLING_STATUSES = ["active", "trialing", "past_due", "paused"];
+
 export interface PaddleClient {
   createPortal(customerId: string): Promise<string>;
   getCustomerEmail(customerId: string): Promise<string | null>;
+  /** Every subscription matching the filter in a status that can still bill. Throws when Paddle cannot answer. */
+  listSubscriptions(filter: PaddleSubscriptionFilter): Promise<PaddleSubscriptionState[]>;
+}
+
+/** True when Paddle may still charge for this subscription: a billing status without a scheduled cancel. */
+export function paddleSubscriptionBills(subscription: PaddleSubscriptionState): boolean {
+  return PADDLE_BILLING_STATUSES.includes(subscription.status) && subscription.scheduledChange !== "cancel";
 }
 
 /** A Paddle API answer with a non-2xx status. */
@@ -47,6 +63,40 @@ export class FetchPaddleClient implements PaddleClient {
     return email.includes("@") ? email : null;
   }
 
+  async listSubscriptions(filter: PaddleSubscriptionFilter): Promise<PaddleSubscriptionState[]> {
+    const [key, ids] = "customerIds" in filter ? ["customer_id", filter.customerIds] : ["id", filter.subscriptionIds];
+    const found: PaddleSubscriptionState[] = [];
+    // Paddle takes comma-separated ids; 50 per request keeps the query short.
+    for (let start = 0; start < ids.length; start += 50) {
+      const query = new URLSearchParams({
+        [key]: ids.slice(start, start + 50).join(","),
+        status: PADDLE_BILLING_STATUSES.join(","),
+        per_page: "200",
+      });
+      let path: string | null = `/subscriptions?${query.toString()}`;
+      for (let page = 0; path; page += 1) {
+        if (page >= 50) throw new Error("paddle subscription list did not end");
+        const response = await this.request(path, { method: "GET" });
+        const data = Array.isArray(response.data) ? response.data : [];
+        for (const item of data) {
+          const record = asRecord(item);
+          found.push({
+            id: stringValue(record.id),
+            status: stringValue(record.status),
+            scheduledChange: stringValue(asRecord(record.scheduled_change).action) || null,
+          });
+        }
+        const pagination = asRecord(asRecord(response.meta).pagination);
+        const next = stringValue(pagination.next);
+        // The API key only goes to this same base; anything else ends the list as an error.
+        if (pagination.has_more !== true || !next) path = null;
+        else if (next.startsWith(`${this.base}/`)) path = next.slice(this.base.length);
+        else throw new Error("paddle pagination left the api base");
+      }
+    }
+    return found;
+  }
+
   private async request(path: string, init: RequestInit): Promise<Record<string, unknown>> {
     if (!this.apiKey) throw new Error("PADDLE_API_KEY is not configured");
     let response: Response;
@@ -71,6 +121,21 @@ export class FetchPaddleClient implements PaddleClient {
 export class FakePaddleClient implements PaddleClient {
   readonly portals: string[] = [];
   readonly customerEmails = new Map<string, string>();
+  /** What Paddle reports per customer id and per subscription id; empty means nothing bills. */
+  readonly subscriptionsByCustomer = new Map<string, PaddleSubscriptionState[]>();
+  readonly subscriptionsById = new Map<string, PaddleSubscriptionState>();
+  /** Set to make listSubscriptions throw, as when Paddle is down. */
+  listFailure: Error | null = null;
+  readonly listCalls: PaddleSubscriptionFilter[] = [];
+
+  async listSubscriptions(filter: PaddleSubscriptionFilter): Promise<PaddleSubscriptionState[]> {
+    this.listCalls.push(filter);
+    if (this.listFailure) throw this.listFailure;
+    const found = "customerIds" in filter
+      ? filter.customerIds.flatMap((id) => this.subscriptionsByCustomer.get(id) ?? [])
+      : filter.subscriptionIds.flatMap((id) => this.subscriptionsById.get(id) ?? []);
+    return found.filter((subscription) => PADDLE_BILLING_STATUSES.includes(subscription.status));
+  }
 
   async createPortal(customerId: string): Promise<string> {
     this.portals.push(customerId);
@@ -163,6 +228,12 @@ export function periodEndsAt(data: Record<string, unknown>): string | null {
 export function customAccountId(data: Record<string, unknown>): string | null {
   const custom = asRecord(data.custom_data);
   const value = stringValue(custom.account_id).trim();
+  return value || null;
+}
+
+/** The checkout ticket id the server put into custom_data at checkout. */
+export function customTicketId(data: Record<string, unknown>): string | null {
+  const value = stringValue(asRecord(data.custom_data).ticket_id).trim();
   return value || null;
 }
 

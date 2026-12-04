@@ -108,6 +108,7 @@ async function clear() {
     env.DB.prepare("DELETE FROM usage_daily"),
     env.DB.prepare("DELETE FROM checkout_tickets"),
     env.DB.prepare("DELETE FROM subscriptions"),
+    env.DB.prepare("DELETE FROM account_paddle_customers"),
     env.DB.prepare("DELETE FROM webhook_logs"),
     env.DB.prepare("DELETE FROM webhook_events"),
     env.DB.prepare("DELETE FROM sessions"),
@@ -118,6 +119,10 @@ async function clear() {
   emailSender.messages.splice(0);
   paddle.portals.splice(0);
   paddle.customerEmails.clear();
+  paddle.subscriptionsByCustomer.clear();
+  paddle.subscriptionsById.clear();
+  paddle.listFailure = null;
+  paddle.listCalls.splice(0);
   now = Math.floor(Date.parse("2026-11-24T16:00:00.000Z") / 1000);
 }
 
@@ -143,17 +148,20 @@ async function sign(payload, timestamp = now) {
 }
 
 function event(overrides = {}) {
+  const data = {
+    id: "sub_test",
+    customer_id: "ctm_test",
+    items: [{ price: { id: "pri_test_monthly" } }],
+    billing_period: { ends_at: new Date((now + 30 * 86400) * 1000).toISOString() },
+    ...overrides,
+  };
+  // A transaction of a subscription names it in subscription_id (revision 16: only that binds a ticket).
+  if (!("subscription_id" in overrides) && String(data.id).startsWith("sub_")) data.subscription_id = data.id;
   return {
     event_id: `evt_${crypto.randomUUID()}`,
     event_type: "transaction.completed",
     occurred_at: new Date(now * 1000).toISOString(),
-    data: {
-      id: "sub_test",
-      customer_id: "ctm_test",
-      items: [{ price: { id: "pri_test_monthly" } }],
-      billing_period: { ends_at: new Date((now + 30 * 86400) * 1000).toISOString() },
-      ...overrides,
-    },
+    data,
   };
 }
 
@@ -202,6 +210,34 @@ describe("account, auth, quota, billing, and deletion", () => {
     }
   });
 
+  it("lists Paddle subscriptions by customer id across pages and refuses a next page off the API base (revision 16)", async () => {
+    const base = "https://sandbox-api.paddle.com";
+    const page = (data, next) => new Response(JSON.stringify({ data, meta: { pagination: { has_more: !!next, next: next ?? null } } }), { status: 200 });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(page([{ id: "sub_a", status: "active", scheduled_change: { action: "cancel" } }], `${base}/subscriptions?after=sub_a`))
+      .mockResolvedValueOnce(page([{ id: "sub_b", status: "paused", scheduled_change: null }]));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new FetchPaddleClient("test-paddle-api-key", base);
+      await expect(client.listSubscriptions({ customerIds: ["ctm_1", "ctm_2"] })).resolves.toEqual([
+        { id: "sub_a", status: "active", scheduledChange: "cancel" },
+        { id: "sub_b", status: "paused", scheduledChange: null },
+      ]);
+      const first = new URL(fetchMock.mock.calls[0][0]);
+      expect(first.pathname).toBe("/subscriptions");
+      expect(first.searchParams.get("customer_id")).toBe("ctm_1,ctm_2");
+      expect(first.searchParams.get("status")).toBe("active,trialing,past_due,paused");
+      expect(fetchMock.mock.calls[1][0]).toBe(`${base}/subscriptions?after=sub_a`);
+
+      fetchMock.mockResolvedValueOnce(page([], "https://elsewhere.invalid/subscriptions?after=x"));
+      await expect(client.listSubscriptions({ subscriptionIds: ["sub_x"] })).rejects.toThrow(/api base/);
+      fetchMock.mockResolvedValueOnce(new Response("{}", { status: 500 }));
+      await expect(client.listSubscriptions({ subscriptionIds: ["sub_x"] })).rejects.toThrow(/500/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("verifies codes, stores a session hash, renews, and logs out", async () => {
     const requested = await call("/auth/request-code", { method: "POST", body: JSON.stringify({ email: "Person@Example.com" }) });
     expect(await body(requested)).toEqual({ ok: true });
@@ -244,12 +280,12 @@ describe("account, auth, quota, billing, and deletion", () => {
     const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'billing@example.com'").first();
     const checkout = await body(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
     expect((await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket, source: "test-webhook" }) })).status).toBe(200);
-    const first = event({ custom_data: { account_id: account.id } });
+    const first = event({ custom_data: checkout.custom_data });
     const payload = JSON.stringify(first);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(payload) }, body: payload })).status).toBe(200);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(payload) }, body: payload })).status).toBe(200);
     now += 1;
-    const transaction = event({ id: "txn_real", subscription_id: "sub_real", custom_data: { account_id: account.id } });
+    const transaction = event({ id: "txn_real", subscription_id: "sub_real", custom_data: checkout.custom_data });
     const transactionPayload = JSON.stringify(transaction);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(transactionPayload) }, body: transactionPayload })).status).toBe(200);
     expect(env.DB.prepare("SELECT id FROM subscriptions WHERE account_id = ? AND id = 'sub_real'").bind(account.id).first().id).toBe("sub_real");
@@ -259,11 +295,11 @@ describe("account, auth, quota, billing, and deletion", () => {
     await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(oldPayload, now - 100) }, body: oldPayload });
     expect(Date.parse(env.DB.prepare("SELECT member_until FROM accounts WHERE id = ?").bind(account.id).first().member_until) / 1000).toBeGreaterThan(now + 20 * 86400);
     for (const [index, type] of ["subscription.canceled", "subscription.past_due"].entries()) {
-      const statusEvent = { event_id: `evt_status_${index}`, event_type: type, occurred_at: new Date((now + index + 1) * 1000).toISOString(), data: { id: `sub_status_${index}`, custom_data: { account_id: account.id }, items: [{ price: { id: "pri_test_monthly" } }], current_billing_period: { ends_at: new Date((now + 3 * 86400) * 1000).toISOString() } } };
+      const statusEvent = { event_id: `evt_status_${index}`, event_type: type, occurred_at: new Date((now + index + 1) * 1000).toISOString(), data: { id: `sub_status_${index}`, custom_data: checkout.custom_data, items: [{ price: { id: "pri_test_monthly" } }], current_billing_period: { ends_at: new Date((now + 3 * 86400) * 1000).toISOString() } } };
       const statusPayload = JSON.stringify(statusEvent);
       await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(statusPayload, now + index + 1) }, body: statusPayload });
     }
-    const unknown = event({ id: "txn_unknown", custom_data: { account_id: account.id }, items: [{ price: { id: "pri_unknown" } }] });
+    const unknown = event({ id: "txn_unknown", custom_data: checkout.custom_data, items: [{ price: { id: "pri_unknown" } }] });
     const unknownPayload = JSON.stringify(unknown);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(unknownPayload) }, body: unknownPayload })).status).toBe(200);
     expect(env.DB.prepare("SELECT kind FROM webhook_logs WHERE kind = 'unknown_price'").first().kind).toBe("unknown_price");
@@ -280,7 +316,7 @@ describe("account, auth, quota, billing, and deletion", () => {
       id: "txn_only",
       subscription_id: "sub_transaction_only",
       status: "completed",
-      custom_data: { account_id: account.id },
+      custom_data: checkout.custom_data,
     });
     const transactionOnlyPayload = JSON.stringify(transactionOnly);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(transactionOnlyPayload) }, body: transactionOnlyPayload })).status).toBe(200);
@@ -288,7 +324,7 @@ describe("account, auth, quota, billing, and deletion", () => {
 
     const created = subscriptionEvent("subscription.created", {
       id: "sub_trialing",
-      custom_data: { account_id: account.id },
+      custom_data: checkout.custom_data,
       current_billing_period: { ends_at: new Date((now + 20 * 86400) * 1000).toISOString() },
     });
     const createdPayload = JSON.stringify(created);
@@ -299,7 +335,7 @@ describe("account, auth, quota, billing, and deletion", () => {
       id: "txn_trialing",
       subscription_id: "sub_trialing",
       status: "completed",
-      custom_data: { account_id: account.id },
+      custom_data: checkout.custom_data,
       billing_period: { ends_at: new Date((now + 30 * 86400) * 1000).toISOString() },
     });
     const completedPayload = JSON.stringify(completed);
@@ -319,7 +355,7 @@ describe("account, auth, quota, billing, and deletion", () => {
     const changed = subscriptionEvent("subscription.created", {
       id: "sub_customer_change",
       customer_id: "ctm_new",
-      custom_data: { account_id: account.id },
+      custom_data: checkout.custom_data,
     });
     const changedPayload = JSON.stringify(changed);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(changedPayload) }, body: changedPayload })).status).toBe(200);
@@ -341,7 +377,7 @@ describe("account, auth, quota, billing, and deletion", () => {
 
     const long = subscriptionEvent("subscription.created", {
       id: "sub_long_period",
-      custom_data: { account_id: account.id },
+      custom_data: checkout.custom_data,
       current_billing_period: { ends_at: longEnd },
     });
     const longPayload = JSON.stringify(long);
@@ -350,7 +386,7 @@ describe("account, auth, quota, billing, and deletion", () => {
     now += 1;
     const short = subscriptionEvent("subscription.created", {
       id: "sub_short_period",
-      custom_data: { account_id: account.id },
+      custom_data: checkout.custom_data,
       current_billing_period: { ends_at: shortEnd },
     });
     const shortPayload = JSON.stringify(short);
@@ -373,6 +409,13 @@ describe("account, auth, quota, billing, and deletion", () => {
     env.DB.prepare("INSERT INTO usage_daily (account_id, server_day, used) VALUES (?, ?, 1)").bind(account.id, "2026-11-25").run();
     env.DB.prepare("INSERT INTO usage_events (account_id, capture_id, server_day, marker, recorded_at) VALUES (?, ?, ?, ?, ?)").bind(account.id, "delete-capture", "2026-11-25", "marker", now).run();
     env.DB.prepare("INSERT INTO reconcile_events (account_id, capture_id, captured_at, received_at) VALUES (?, ?, ?, ?)").bind(account.id, "delete-offline", "2026-11-25T00:00:00Z", now).run();
+    // The redeemed ticket is bound to no subscription yet: the payment may still be on its way.
+    const pending = await call("/account", { method: "DELETE" }, token);
+    expect(pending.status).toBe(409);
+    expect(await body(pending)).toEqual({ error: "checkout_pending", message: "付款正在处理，请稍后再试" });
+    env.DB.prepare("UPDATE checkout_tickets SET subscription_id = 'sub_delete' WHERE account_id = ?").bind(account.id).run();
+    now += 1;
+    paddle.subscriptionsByCustomer.set("ctm_delete", [{ id: "sub_delete", status: "active", scheduledChange: null }]);
     const refused = await call("/account", { method: "DELETE" }, token);
     expect(refused.status).toBe(409);
     expect(await body(refused)).toEqual({
@@ -382,7 +425,8 @@ describe("account, auth, quota, billing, and deletion", () => {
     });
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_accounts WHERE account_id = ? AND deleting_at IS NOT NULL").bind(account.id).first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM usage_daily WHERE account_id = ?").bind(account.id).first().count).toBe(1);
-    env.DB.prepare("UPDATE subscriptions SET cancel_scheduled = 1 WHERE id = 'sub_delete'").run();
+    // Paddle itself reports the cancel scheduled; the local row is not what lets it through.
+    paddle.subscriptionsByCustomer.set("ctm_delete", [{ id: "sub_delete", status: "active", scheduledChange: "cancel" }]);
     expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM deleted_paddle_subscriptions").first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM sessions WHERE account_id = ?").bind(account.id).first().count).toBe(0);
@@ -428,7 +472,7 @@ describe("grok review regressions", () => {
     const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'bound-email@example.com'").first();
     const checkout = await body(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
     await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket, source: "node-review" }) });
-    const valid = event({ id: "sub_bound", customer_id: "ctm_bound", custom_data: { account_id: account.id } });
+    const valid = event({ id: "sub_bound", customer_id: "ctm_bound", custom_data: checkout.custom_data });
     const validBody = JSON.stringify(valid);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(validBody) }, body: validBody })).status).toBe(200);
     const hijack = event({ id: "sub_hijack", email: "bound-email@example.com", customer_id: "ctm_attacker", custom_data: null });
@@ -634,7 +678,7 @@ describe("apple purchases and separate platform membership", () => {
     const purchased = subscriptionEvent("subscription.activated", {
       status: "active",
       id: "sub_platforms",
-      custom_data: { account_id: account.id },
+      custom_data: checkout.custom_data,
     });
     const raw = JSON.stringify(purchased);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(raw) }, body: raw })).status).toBe(200);

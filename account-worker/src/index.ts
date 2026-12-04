@@ -15,6 +15,7 @@ import {
   type PaddleClient,
   customerIdOf,
   customAccountId,
+  customTicketId,
   emailOf,
   eventId,
   firstPriceId,
@@ -22,6 +23,7 @@ import {
   periodEndsAt,
   planForPrice,
   priceIdOf,
+  paddleSubscriptionBills,
   stringValue,
   verifyPaddleSignature,
   type BillingPlan,
@@ -150,7 +152,7 @@ export async function runScheduled(env: Env, now: number, services: WorkerServic
     services.cloudNotifier ?? new LogCloudNotifier(),
     {
       olderThan: now - DELETION_RESUME_AFTER_SECONDS,
-      resume: (db, bucket, accountId, at) => resumeAccountDeletion(db, bucket, accountId, at),
+      resume: (db, bucket, accountId, at) => resumeAccountDeletion(db, bucket, accountId, at, paddleClientFor(env, services)),
     },
   );
 }
@@ -639,18 +641,22 @@ async function checkout(request: Request, env: Env, now: number, origin: string)
   if (!priceId) return json({ error: "checkout_unavailable" }, 503, origin);
   const ticket = randomToken(24);
   const ticketHash = await hashSecret(ticket, pepper(env));
-  const customData = JSON.stringify({ account_id: session.account.id });
+  // ticket_id goes into the Paddle checkout's custom_data; the webhook finds
+  // this ticket by it and by nothing else.
+  const ticketId = crypto.randomUUID();
+  const customDataValue = { account_id: session.account.id, ticket_id: ticketId };
+  const customData = JSON.stringify(customDataValue);
   // The deleting check is part of the insert, so a deletion mark written after the check above still stops it.
   const issued = await env.DB.prepare(
-    `INSERT INTO checkout_tickets (ticket_hash, account_id, price_id, plan, custom_data, expires_at, created_at)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT ${accountDeletingSql("?2")}`,
-  ).bind(ticketHash, session.account.id, priceId, plan, customData, now + CHECKOUT_TTL_SECONDS, now).run();
+    `INSERT INTO checkout_tickets (ticket_hash, account_id, price_id, plan, custom_data, expires_at, created_at, ticket_id)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE NOT ${accountDeletingSql("?2")}`,
+  ).bind(ticketHash, session.account.id, priceId, plan, customData, now + CHECKOUT_TTL_SECONDS, now, ticketId).run();
   if ((issued.meta.changes ?? 0) !== 1) return json({ error: "account_deleting" }, 409, origin);
   return json({
     ticket,
     price_id: priceId,
     plan,
-    custom_data: { account_id: session.account.id },
+    custom_data: customDataValue,
     checkout_url: `https://scroll.mymomentsmaker.com/pricing?checkout=${encodeURIComponent(ticket)}`,
     expires_at: now + CHECKOUT_TTL_SECONDS,
   }, 200, origin);
@@ -706,10 +712,11 @@ async function portal(request: Request, env: Env, now: number, origin: string, s
 
 /**
  * The customer id whose billing portal this account may open: from a hard
- * subscription row of the account, with no open hard_conflict on any
- * subscription of that customer id, and the customer id on no other account
- * (account row or subscription row). The portal shows every subscription of a
- * customer, so any doubt about one of them closes it.
+ * subscription row of the account, listed in account_paddle_customers under
+ * this account alone, on no other account (account row or subscription row),
+ * and with no open hard_conflict on any subscription of that customer id. The
+ * portal shows every subscription of a customer, so any doubt about one of
+ * them closes it.
  */
 async function portalCustomerId(db: D1Database, accountId: string): Promise<string | null> {
   const row = await db.prepare(
@@ -718,6 +725,8 @@ async function portalCustomerId(db: D1Database, accountId: string): Promise<stri
         AND NOT EXISTS (SELECT 1 FROM subscriptions o
                          WHERE o.source = 'paddle' AND o.paddle_customer_id = s.paddle_customer_id AND o.account_id <> ?1)
         AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.paddle_customer_id = s.paddle_customer_id AND a.id <> ?1)
+        AND NOT EXISTS (SELECT 1 FROM account_paddle_customers p
+                         WHERE p.customer_id = s.paddle_customer_id AND p.account_id <> ?1)
         AND NOT EXISTS (SELECT 1 FROM subscriptions c
                          WHERE c.source = 'paddle' AND c.paddle_customer_id = s.paddle_customer_id
                            AND ${openHardConflictSql("c.id")})
@@ -737,18 +746,62 @@ function openHardConflictSql(subscriptionIdExpr: string): string {
 }
 
 /**
- * True while the account has a Paddle subscription that can still bill (any
- * attribution; neither canceled nor scheduled to cancel; a transaction-only
- * row is not a subscription), or a subscription row in open hard_conflict.
- * Account deletion is refused (409) while this holds: the server never
- * cancels a Paddle subscription itself.
+ * Local reasons that stop an account deletion mark, checked in the mark
+ * statement itself: a Paddle subscription row of the account that is not
+ * canceled and was written at or after `since` (the moment the deletion asked
+ * Paddle, so Paddle's answer may not cover it), or a row in open
+ * hard_conflict. A transaction-only row is not a subscription. Older rows do
+ * not decide anything: Paddle's live answer does (paddleStillBills).
  */
-function paddleBillingOpenSql(accountIdExpr: string): string {
+function paddleChangedSinceSql(accountIdExpr: string, sinceExpr: string): string {
   return `EXISTS (SELECT 1 FROM subscriptions
                    WHERE account_id = ${accountIdExpr} AND source = 'paddle'
-                     AND ((COALESCE(status, '') <> 'canceled' AND cancel_scheduled = 0
+                     AND ((COALESCE(status, '') <> 'canceled' AND updated_at >= ${sinceExpr}
                            AND substr(id, 1, 4) <> 'txn_')
                           OR ${openHardConflictSql("subscriptions.id")}))`;
+}
+
+/** A redeemed checkout of the account no subscription has been bound to yet, created after `sinceExpr`. */
+function checkoutPendingSql(accountIdExpr: string, sinceExpr: string): string {
+  return `EXISTS (SELECT 1 FROM checkout_tickets
+                   WHERE account_id = ${accountIdExpr} AND used_at IS NOT NULL AND redeemed_source IS NOT NULL
+                     AND subscription_id IS NULL AND created_at > ${sinceExpr})`;
+}
+
+/** A redeemed, unbound checkout younger than this stops account deletion: the payment may still be on its way. */
+const CHECKOUT_PENDING_SECONDS = 24 * 60 * 60;
+
+type PaddleLiveAnswer = "clear" | "billing" | "unavailable";
+
+/**
+ * Asks Paddle whether any subscription tied to the account can still bill:
+ * every customer id the account was ever seen with (account_paddle_customers,
+ * the account row, its subscription rows), and by id every subscription row
+ * without a customer id. Billing: active, trialing, past_due or paused without
+ * a scheduled cancel. Any Paddle failure is "unavailable", never "clear".
+ */
+async function paddleStillBills(db: D1Database, client: PaddleClient, accountId: string): Promise<PaddleLiveAnswer> {
+  const customers = (await db.prepare(
+    `SELECT customer_id FROM account_paddle_customers WHERE account_id = ?1
+     UNION SELECT paddle_customer_id FROM accounts WHERE id = ?1 AND paddle_customer_id IS NOT NULL
+     UNION SELECT paddle_customer_id FROM subscriptions
+            WHERE account_id = ?1 AND source = 'paddle' AND paddle_customer_id IS NOT NULL`,
+  ).bind(accountId).all<{ customer_id: string }>()).results.map((row) => row.customer_id);
+  const bare = (await db.prepare(
+    `SELECT id FROM subscriptions
+      WHERE account_id = ? AND source = 'paddle' AND paddle_customer_id IS NULL
+        AND substr(id, 1, 4) <> 'txn_' AND substr(id, 1, 12) <> 'transaction:'`,
+  ).bind(accountId).all<{ id: string }>()).results.map((row) => row.id);
+  try {
+    const found = [
+      ...(customers.length ? await client.listSubscriptions({ customerIds: customers }) : []),
+      ...(bare.length ? await client.listSubscriptions({ subscriptionIds: bare }) : []),
+    ];
+    return found.some(paddleSubscriptionBills) ? "billing" : "clear";
+  } catch (error) {
+    console.error(JSON.stringify({ kind: "paddle_subscription_list_failed", error: String(error) }));
+    return "unavailable";
+  }
 }
 
 /**
@@ -878,7 +931,12 @@ async function applyPaddleMembership(
       statements.push(logStatement(db, eventID, "customer_lookup_failed", JSON.stringify({ error: String(error) }), now));
     }
   }
-  const ticketProof = await checkoutTicketProof(db, claimed, priceId ?? "", subscriptionId);
+  // Only a real subscription id can be bound to a ticket: a transaction event
+  // without subscription_id proves nothing about a subscription.
+  const realSubscriptionId = eventType.startsWith("subscription.") ? stringValue(data.id) : stringValue(data.subscription_id);
+  const ticketProof = realSubscriptionId === subscriptionId
+    ? await checkoutTicketProof(db, claimed, customTicketId(data), subscriptionId)
+    : null;
   const verifiedCustomAccountId = ticketProof?.accountId ?? null;
   const owner = await paddleAccountOwner(db, existingSubscription, verifiedCustomAccountId, customerId, email);
   if (owner.kind === "conflict") {
@@ -897,15 +955,13 @@ async function applyPaddleMembership(
     }
     return paddleRetry(eventID, "account_not_found", { eventType, subscriptionId });
   }
-  const endsAt = periodEndsAt(data);
+  // Paddle's immediate cancel can carry no billing period: the subscription
+  // ended when it was canceled.
+  const endsAt = periodEndsAt(data)
+    ?? (eventType === "subscription.canceled" ? canceledAt(data, occurred) : null);
   if (!endsAt) return paddleRetry(eventID, "missing_billing_period", { eventType });
   const endSeconds = Math.floor(Date.parse(endsAt) / 1000);
   if (!Number.isFinite(endSeconds)) return paddleRetry(eventID, "invalid_billing_period", { eventType, endsAt });
-  // A customer id is recorded on this account (account row or subscription
-  // row) only when no other existing account owns it.
-  const customerOwners = customerId ? await customerAccountIds(db, customerId) : [];
-  const customerFree = !!customerId && customerOwners.every((id) => id === account.id);
-  const recordedCustomer = customerFree ? customerId : null;
   // Hard: a redeemed ticket of this account bound to this subscription (or
   // free and bound by this event), or the subscription row was itself
   // established that way. custom_data alone, a customer id or an email only
@@ -948,25 +1004,18 @@ async function applyPaddleMembership(
   // row), and an inferred row keeps its owner otherwise.
   const newer = !existing || occurred > existing.occurred_at
     || (occurred === existing.occurred_at && eventID > (existing.event_id ?? ""));
-  const upgrading = hard && existing?.attribution === "inferred";
   const rowAccount = existing && existing.attribution === "hard" ? existing.account_id
     : !existing || hard ? account.id : existing.account_id;
   const rowAttribution = existing?.attribution === "hard" || hard ? "hard" : "inferred";
-  // A hard row's customer id is portal access: it comes only from an event
-  // that is itself hard evidence for that same account. A row upgraded from
-  // inferred drops the customer id inferred events gave it.
-  let rowCustomer: string | null;
-  if (rowAttribution === "hard") {
-    const proof = hard && rowAccount === account.id;
-    if (!existing || upgrading) rowCustomer = proof ? recordedCustomer : null;
-    else rowCustomer = proof && newer && recordedCustomer ? recordedCustomer : existing.paddle_customer_id;
-  } else if (!existing) {
-    rowCustomer = customerId ? recordedCustomer : account.paddle_customer_id;
-  } else {
-    rowCustomer = newer ? recordedCustomer ?? existing.paddle_customer_id : existing.paddle_customer_id;
-  }
-  const accountCustomer = recordedCustomer && (!account.paddle_customer_id || verifiedCustomAccountId === account.id)
-    ? recordedCustomer
+  // A subscription has one Paddle customer: the row takes the event's customer
+  // id and never loses one (no NULL is written over it). A customer id shared
+  // with another account is not hidden; account_paddle_customers lists every
+  // account it was seen on, and the portal stays closed for all of them.
+  const rowCustomer = existing
+    ? (newer ? customerId ?? existing.paddle_customer_id : existing.paddle_customer_id ?? customerId)
+    : customerId ?? account.paddle_customer_id;
+  const accountCustomer = customerId && (!account.paddle_customer_id || verifiedCustomAccountId === account.id)
+    ? customerId
     : null;
   // What this decision was read from. Checked again inside the batch.
   guard.add("EXISTS (SELECT 1 FROM accounts WHERE id = ?)", account.id)
@@ -982,13 +1031,13 @@ async function applyPaddleMembership(
   } else {
     guard.add("NOT EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)", subscriptionId);
   }
-  if (recordedCustomer) {
-    guard.add(
-      `NOT EXISTS (SELECT 1 FROM accounts WHERE paddle_customer_id = ? AND id <> ?)
-       AND NOT EXISTS (SELECT 1 FROM subscriptions s JOIN accounts a ON a.id = s.account_id
-                        WHERE s.source = 'paddle' AND s.paddle_customer_id = ? AND s.account_id <> ?)`,
-      recordedCustomer, account.id, recordedCustomer, account.id,
-    );
+  if (customerId) {
+    // Only added, never changed: every account a customer id was seen on.
+    for (const owner of new Set([account.id, rowAccount])) {
+      statements.push(db.prepare(
+        "INSERT OR IGNORE INTO account_paddle_customers (account_id, customer_id, first_seen_at) VALUES (?, ?, ?)",
+      ).bind(owner, customerId, now));
+    }
   }
   if (ticketProof?.bindTicket && ticketProof.accountId === account.id && rowAccount === account.id) {
     // The first event this ticket proves binds it to this subscription; from
@@ -1053,13 +1102,19 @@ function paddleClientFor(env: Env, services: WorkerServices): PaddleClient {
   return services.paddleClient ?? new FetchPaddleClient(env.PADDLE_API_KEY || "", env.PADDLE_API_BASE || "https://api.paddle.com");
 }
 
-/** Existing accounts a Paddle customer id is bound to, on the account or on one of its subscriptions. */
+/**
+ * Existing accounts a Paddle customer id is bound to: on the account, on one
+ * of its subscriptions, or in account_paddle_customers.
+ */
 async function customerAccountIds(db: D1Database, customerId: string): Promise<string[]> {
   const rows = (await db.prepare(
     `SELECT id AS account_id FROM accounts WHERE paddle_customer_id = ?1
      UNION
      SELECT s.account_id FROM subscriptions s JOIN accounts a ON a.id = s.account_id
-      WHERE s.source = 'paddle' AND s.paddle_customer_id = ?1`,
+      WHERE s.source = 'paddle' AND s.paddle_customer_id = ?1
+     UNION
+     SELECT c.account_id FROM account_paddle_customers c JOIN accounts a ON a.id = c.account_id
+      WHERE c.customer_id = ?1`,
   ).bind(customerId).all<{ account_id: string }>()).results;
   return rows.map((row) => row.account_id);
 }
@@ -1197,30 +1252,32 @@ async function accountEmailTaken(db: D1Database, email: string): Promise<boolean
 }
 
 /**
- * The redeemed checkout ticket of the account custom_data names that proves
- * this subscription: one already bound to it, else the newest one of the same
- * price bound to no subscription yet (bindTicket: the event binds it). A
- * ticket bound to another subscription proves nothing here.
+ * The redeemed checkout ticket custom_data.ticket_id names, when it belongs to
+ * the account custom_data names and is bound to this subscription or to none
+ * yet (bindTicket: the event binds it). Nothing else finds a ticket: no
+ * ticket_id, no proof.
  */
 async function checkoutTicketProof(
   db: D1Database,
   customAccountID: string | null,
-  priceId: string,
+  ticketId: string | null,
   subscriptionId: string,
 ): Promise<{ accountId: string; bindTicket: string | null } | null> {
-  if (!customAccountID) return null;
-  const bound = await db.prepare(
-    `SELECT 1 AS bound FROM checkout_tickets
-      WHERE account_id = ? AND subscription_id = ? AND used_at IS NOT NULL AND redeemed_source IS NOT NULL LIMIT 1`,
-  ).bind(customAccountID, subscriptionId).first();
-  if (bound) return { accountId: customAccountID, bindTicket: null };
-  const free = await db.prepare(
-    `SELECT ticket_hash FROM checkout_tickets
-      WHERE account_id = ? AND price_id = ? AND subscription_id IS NULL
-        AND used_at IS NOT NULL AND redeemed_source IS NOT NULL
-      ORDER BY used_at DESC, ticket_hash LIMIT 1`,
-  ).bind(customAccountID, priceId).first<{ ticket_hash: string }>();
-  return free ? { accountId: customAccountID, bindTicket: free.ticket_hash } : null;
+  if (!customAccountID || !ticketId) return null;
+  const ticket = await db.prepare(
+    `SELECT ticket_hash, account_id, subscription_id FROM checkout_tickets
+      WHERE ticket_id = ? AND used_at IS NOT NULL AND redeemed_source IS NOT NULL`,
+  ).bind(ticketId).first<{ ticket_hash: string; account_id: string; subscription_id: string | null }>();
+  if (!ticket || ticket.account_id !== customAccountID) return null;
+  if (ticket.subscription_id === subscriptionId) return { accountId: ticket.account_id, bindTicket: null };
+  if (ticket.subscription_id === null) return { accountId: ticket.account_id, bindTicket: ticket.ticket_hash };
+  return null;
+}
+
+/** When an immediately canceled subscription ended: canceled_at, else the event time. */
+function canceledAt(data: Record<string, unknown>, occurred: number): string {
+  const value = stringValue(data.canceled_at);
+  return value && Number.isFinite(Date.parse(value)) ? value : isoFromMillis(occurred * 1000);
 }
 
 async function logWebhook(db: D1Database, eventIdValue: string, kind: string, detail: string, now: number): Promise<void> {
@@ -1235,11 +1292,11 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
   const session = await requireSession(request, env, now, origin);
   if (session instanceof Response) return session;
   const accountId = session.account.id;
-  // Order: refuse while a Paddle subscription can still bill (the customer
-  // cancels it in the billing portal first; the server never cancels it), mark
-  // the account as deleting (cloud writes, purchases and webhook writes stop),
-  // empty R2 and check the prefix, then remove every row. A retry after any
-  // failure resumes from the mark.
+  // Order: refuse while a checkout is being paid or Paddle itself says a
+  // subscription can still bill (the customer cancels it in the billing portal
+  // first; the server never cancels it), mark the account as deleting (cloud
+  // writes, purchases and webhook writes stop), empty R2 and check the prefix,
+  // then remove every row. A retry after any failure resumes from the mark.
   const cloud = await env.DB.prepare(
     `SELECT (SELECT deleting_at FROM cloud_accounts WHERE account_id = ?1) AS deleting_at,
             (SELECT COUNT(*) FROM cloud_items WHERE account_id = ?1)
@@ -1249,31 +1306,81 @@ async function deleteAccount(request: Request, env: Env, now: number, origin: st
     // Rows without a reachable bucket: removing them would strand the objects.
     return json({ error: "cloud_unavailable" }, 503, origin);
   }
+  const client = paddleClientFor(env, services);
+  const pendingSince = now - CHECKOUT_PENDING_SECONDS;
   if (cloud?.deleting_at === null || cloud?.deleting_at === undefined) {
-    // The check is part of the mark, so a subscription a webhook records
-    // between a read and the mark still stops it; once the mark is written,
-    // webhooks write nothing to the account.
+    const blocked = await deletionBlock(env.DB, client, accountId, now);
+    if (blocked) return deletionRefused(blocked, env, services, accountId, origin);
+    // Asked Paddle at `now`. The mark checks again in the same statement: a
+    // redeemed unbound checkout, or a subscription row written since `now`
+    // (Paddle's answer may predate it), still stops it; once the mark is
+    // written, webhooks write nothing to the account.
     let marked: number;
     try {
       marked = (await env.DB.prepare(
         `INSERT INTO cloud_accounts (account_id, quota_bytes, updated_at, deleting_at)
-         SELECT ?1, NULL, ?2, ?2 WHERE NOT ${paddleBillingOpenSql("?1")}
+         SELECT ?1, NULL, ?2, ?2
+          WHERE NOT ${paddleChangedSinceSql("?1", "?2")} AND NOT ${checkoutPendingSql("?1", "?3")}
          ON CONFLICT(account_id) DO UPDATE SET
            deleting_at = COALESCE(cloud_accounts.deleting_at, excluded.deleting_at),
            updated_at = excluded.updated_at`,
-      ).bind(accountId, now).run()).meta.changes ?? 0;
+      ).bind(accountId, now, pendingSince).run()).meta.changes ?? 0;
     } catch (error) {
       console.error(JSON.stringify({ kind: "account_delete_mark_failed", error: String(error) }));
       return json({ error: "account_delete_failed" }, 502, origin);
     }
-    if (marked !== 1) return subscriptionActive(env, services, accountId, origin);
+    if (marked !== 1) {
+      const pending = await env.DB.prepare(`SELECT 1 AS pending WHERE ${checkoutPendingSql("?1", "?2")}`)
+        .bind(accountId, pendingSince).first();
+      return deletionRefused(pending ? "checkout_pending" : "subscription_active", env, services, accountId, origin);
+    }
   }
-  const finished = await finishAccountDeletion(env.DB, env.SCROLL_CLOUD, { id: accountId, email: session.account.email }, now);
+  // A fresh mark was just checked against Paddle; a mark found from an
+  // earlier request is checked again before anything is removed.
+  const recheck = cloud?.deleting_at === null || cloud?.deleting_at === undefined ? null : client;
+  const finished = await finishAccountDeletion(env.DB, env.SCROLL_CLOUD, { id: accountId, email: session.account.email }, now, recheck);
   if (!finished.ok) {
-    if (finished.error === "subscription_active") return subscriptionActive(env, services, accountId, origin);
+    if (finished.error === "subscription_active" || finished.error === "checkout_pending" || finished.error === "billing_unavailable") {
+      return deletionRefused(finished.error, env, services, accountId, origin);
+    }
     return json({ error: finished.error }, 502, origin);
   }
   return json({ ok: true, apple_subscription_active: finished.appleSubscriptionActive }, 200, origin);
+}
+
+type DeletionBlock = "subscription_active" | "checkout_pending" | "billing_unavailable";
+
+/**
+ * Why the account cannot be deleted yet, or null: a redeemed checkout no
+ * subscription is bound to yet (under 24 hours old), a Paddle subscription
+ * that Paddle says can still bill, Paddle not answering, or an open
+ * hard_conflict on one of its rows.
+ */
+async function deletionBlock(db: D1Database, client: PaddleClient, accountId: string, now: number): Promise<DeletionBlock | null> {
+  const local = await db.prepare(
+    `SELECT ${checkoutPendingSql("?1", "?2")} AS pending,
+            EXISTS (SELECT 1 FROM subscriptions WHERE account_id = ?1 AND source = 'paddle'
+                     AND ${openHardConflictSql("subscriptions.id")}) AS conflict`,
+  ).bind(accountId, now - CHECKOUT_PENDING_SECONDS).first<{ pending: number; conflict: number }>();
+  if (Number(local?.pending ?? 0) === 1) return "checkout_pending";
+  if (Number(local?.conflict ?? 0) === 1) return "subscription_active";
+  const live = await paddleStillBills(db, client, accountId);
+  if (live === "unavailable") return "billing_unavailable";
+  return live === "billing" ? "subscription_active" : null;
+}
+
+const CHECKOUT_PENDING_MESSAGE = "付款正在处理，请稍后再试";
+
+async function deletionRefused(
+  reason: DeletionBlock,
+  env: Env,
+  services: WorkerServices,
+  accountId: string,
+  origin: string,
+): Promise<Response> {
+  if (reason === "checkout_pending") return json({ error: "checkout_pending", message: CHECKOUT_PENDING_MESSAGE }, 409, origin);
+  if (reason === "billing_unavailable") return json({ error: "billing_unavailable" }, 503, origin);
+  return subscriptionActive(env, services, accountId, origin);
 }
 
 /** 409 for a deletion while Paddle can still bill, with the billing portal when it may be opened. */
@@ -1289,27 +1396,36 @@ async function subscriptionActive(env: Env, services: WorkerServices, accountId:
 }
 
 type DeletionOutcome = { ok: true; appleSubscriptionActive: boolean }
-  | { ok: false; error: "subscription_active" | "cloud_delete_failed" | "account_delete_failed" };
+  | { ok: false; error: DeletionBlock | "cloud_delete_failed" | "account_delete_failed" };
 
 /**
  * The steps of account deletion once the account is marked deleting: empty R2
  * and check the prefix, then remove every row in one D1 batch. Any failure
- * stops before the batch. A Paddle subscription that can still bill stops it
- * too (subscription_active): marks written before this rule existed are not
- * finished over one. Used by DELETE /account and by the cron that resumes
- * deletions left in deleting for more than 24 hours. email is null when the
- * accounts row is already gone; then only cloud rows remain to remove.
+ * stops before the batch. With a Paddle client (a mark found from an earlier
+ * request, or the cron) Paddle is asked again first and every deletionBlock
+ * reason stops it; marks written before this rule existed are not finished
+ * over a subscription that still bills. Without one (a mark just written over
+ * a fresh check) only an open hard_conflict stops it. Used by DELETE /account
+ * and by the cron that resumes deletions left in deleting for more than 24
+ * hours. email is null when the accounts row is already gone; then only cloud
+ * rows remain to remove.
  */
 async function finishAccountDeletion(
   db: D1Database,
   bucket: R2Bucket | undefined,
   account: { id: string; email: string | null },
   now: number,
+  paddle: PaddleClient | null,
 ): Promise<DeletionOutcome> {
   const accountId = account.id;
-  const billingOpen = async (): Promise<boolean> =>
-    (await db.prepare(`SELECT 1 AS open WHERE ${paddleBillingOpenSql("?")}`).bind(accountId).first()) !== null;
-  if (await billingOpen()) return { ok: false, error: "subscription_active" };
+  if (paddle) {
+    const blocked = await deletionBlock(db, paddle, accountId, now);
+    if (blocked) return { ok: false, error: blocked };
+  } else if (await db.prepare(
+    `SELECT 1 AS conflict FROM subscriptions WHERE account_id = ? AND source = 'paddle' AND ${openHardConflictSql("subscriptions.id")}`,
+  ).bind(accountId).first()) {
+    return { ok: false, error: "subscription_active" };
+  }
   if (bucket) {
     try {
       await purgeAccountObjects(bucket, accountId);
@@ -1339,6 +1455,7 @@ async function finishAccountDeletion(
     db.prepare("DELETE FROM checkout_tickets WHERE account_id = ?").bind(accountId),
     ...(email === null ? [] : [db.prepare("DELETE FROM auth_codes WHERE email = ?").bind(email)]),
     db.prepare("DELETE FROM subscriptions WHERE account_id = ?").bind(accountId),
+    db.prepare("DELETE FROM account_paddle_customers WHERE account_id = ?").bind(accountId),
     db.prepare("DELETE FROM sessions WHERE account_id = ?").bind(accountId),
     db.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
   ];
@@ -1353,9 +1470,15 @@ async function finishAccountDeletion(
 const DELETION_RESUME_AFTER_SECONDS = 24 * 60 * 60;
 
 /** Cron hook: finishes one account stuck in deleting. Throws on failure so the run logs and skips it. */
-async function resumeAccountDeletion(db: D1Database, bucket: R2Bucket, accountId: string, now: number): Promise<void> {
+async function resumeAccountDeletion(
+  db: D1Database,
+  bucket: R2Bucket,
+  accountId: string,
+  now: number,
+  paddle: PaddleClient,
+): Promise<void> {
   const account = await db.prepare("SELECT email FROM accounts WHERE id = ?").bind(accountId).first<{ email: string }>();
-  const outcome = await finishAccountDeletion(db, bucket, { id: accountId, email: account?.email ?? null }, now);
+  const outcome = await finishAccountDeletion(db, bucket, { id: accountId, email: account?.email ?? null }, now, paddle);
   if (!outcome.ok) throw new Error(outcome.error);
 }
 

@@ -1,8 +1,8 @@
 -- Member cloud space and private share links.
 -- Objects live in R2 (binding SCROLL_CLOUD) under u/<account_id>/<item_id>/<original|thumb>.
 -- This migration adds tables, two columns to subscriptions (attribution,
--- cancel_scheduled) and one to checkout_tickets (subscription_id), see the end
--- of the file. deleted_paddle_subscriptions is left as it is, unused. Nothing is dropped. It holds the final structure of the cloud space
+-- cancel_scheduled), two to checkout_tickets (subscription_id, ticket_id) and
+-- the account_paddle_customers table, see the end of the file. deleted_paddle_subscriptions is left as it is, unused. Nothing is dropped. It holds the final structure of the cloud space
 -- (an earlier 0007 was folded in before any environment applied either file).
 -- All *_at columns are unix seconds, like the rest of this schema.
 
@@ -147,11 +147,36 @@ ALTER TABLE subscriptions ADD COLUMN attribution TEXT NOT NULL DEFAULT 'inferred
 UPDATE subscriptions SET attribution = 'hard' WHERE source = 'apple';
 
 -- 1 when the newest subscription event carried scheduled_change.action =
--- 'cancel' (canceled at period end, no renewal). Account deletion is refused
--- while a Paddle row of the account is neither canceled nor scheduled to cancel.
+-- 'cancel' (canceled at period end, no renewal). Shown only: account deletion
+-- asks Paddle itself whether a subscription still bills.
 ALTER TABLE subscriptions ADD COLUMN cancel_scheduled INTEGER NOT NULL DEFAULT 0;
 
 -- The subscription the first ticket-verified event bound this ticket to. From
 -- then on the ticket is hard evidence for that subscription only. NULL: not
 -- bound yet. Old tickets stay NULL (nothing ties them to a subscription).
 ALTER TABLE checkout_tickets ADD COLUMN subscription_id TEXT;
+
+-- The id the server puts into the checkout's Paddle custom_data (ticket_id).
+-- A webhook finds its ticket only by this id. Not secret (the customer sees
+-- custom_data); the redeem token stays the hashed ticket. NULL on older tickets.
+ALTER TABLE checkout_tickets ADD COLUMN ticket_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS checkout_tickets_ticket_id ON checkout_tickets(ticket_id);
+
+-- Every Paddle customer id a webhook has tied to an account. Rows are only
+-- added (INSERT OR IGNORE), never changed; they go with the account. Account
+-- deletion asks Paddle about each of them; the billing portal opens only for a
+-- customer id listed under one account alone.
+CREATE TABLE IF NOT EXISTS account_paddle_customers (
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  customer_id TEXT NOT NULL,
+  first_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (account_id, customer_id)
+);
+CREATE INDEX IF NOT EXISTS account_paddle_customers_customer ON account_paddle_customers(customer_id);
+
+INSERT OR IGNORE INTO account_paddle_customers (account_id, customer_id, first_seen_at)
+  SELECT id, paddle_customer_id, COALESCE(updated_at, 0) FROM accounts WHERE paddle_customer_id IS NOT NULL;
+INSERT OR IGNORE INTO account_paddle_customers (account_id, customer_id, first_seen_at)
+  SELECT s.account_id, s.paddle_customer_id, COALESCE(s.updated_at, 0)
+    FROM subscriptions s JOIN accounts a ON a.id = s.account_id
+   WHERE s.source = 'paddle' AND s.paddle_customer_id IS NOT NULL;

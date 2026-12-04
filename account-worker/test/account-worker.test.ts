@@ -18,6 +18,7 @@ async function clearDatabase() {
     env.DB.prepare("DELETE FROM usage_daily"),
     env.DB.prepare("DELETE FROM checkout_tickets"),
     env.DB.prepare("DELETE FROM subscriptions"),
+    env.DB.prepare("DELETE FROM account_paddle_customers"),
     env.DB.prepare("DELETE FROM webhook_logs"),
     env.DB.prepare("DELETE FROM webhook_events"),
     env.DB.prepare("DELETE FROM sessions"),
@@ -28,6 +29,9 @@ async function clearDatabase() {
   emailSender.messages.splice(0);
   paddle.portals.splice(0);
   paddle.customerEmails.clear();
+  paddle.subscriptionsByCustomer.clear();
+  paddle.subscriptionsById.clear();
+  paddle.listFailure = null;
   now = Math.floor(Date.parse("2026-11-24T16:00:00.000Z") / 1000);
 }
 
@@ -222,7 +226,7 @@ describe("Paddle webhooks", () => {
     const checkout = await jsonResponse(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
     await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket, source: "test-signature" }) });
     const account = await env.DB.prepare("SELECT id FROM accounts WHERE email = 'signature@example.com'").first<{ id: string }>();
-    const body = JSON.stringify(transactionEvent({ id: "txn_sig", custom_data: { account_id: account?.id } }));
+    const body = JSON.stringify(transactionEvent({ id: "txn_sig", subscription_id: "sub_sig", custom_data: checkout.custom_data }));
     const valid = await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(body) }, body });
     expect(valid.status).toBe(200);
     const staleHeader = await sign(body, now - 301);
@@ -235,7 +239,7 @@ describe("Paddle webhooks", () => {
     const account = await env.DB.prepare("SELECT id FROM accounts WHERE email = 'billing@example.com'").first<{ id: string }>();
     const checkout = await jsonResponse(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
     expect((await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket, source: "test-webhook" }) })).status).toBe(200);
-    const first = transactionEvent({ id: "sub_order", custom_data: { account_id: account?.id }, status: "active" });
+    const first = transactionEvent({ id: "txn_order", subscription_id: "sub_order", custom_data: checkout.custom_data, status: "active" });
     const firstBody = JSON.stringify(first);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(firstBody) }, body: firstBody })).status).toBe(200);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(firstBody) }, body: firstBody })).status).toBe(200);
@@ -251,9 +255,11 @@ describe("Paddle webhooks", () => {
   it("handles canceled and past_due through period end, and logs unknown prices", async () => {
     const token = await login("status@example.com");
     const account = await env.DB.prepare("SELECT id FROM accounts WHERE email = 'status@example.com'").first<{ id: string }>();
+    const checkout = await jsonResponse(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
+    await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket, source: "test-status" }) });
     const ends = new Date((now + 3 * 86400) * 1000).toISOString();
     for (const [index, eventType] of ["subscription.canceled", "subscription.past_due"] .entries()) {
-      const event = { event_id: `evt_status_${index}`, event_type: eventType, occurred_at: new Date((now + index + 1) * 1000).toISOString(), data: { id: `sub_status_${index}`, customer_id: "ctm_status", custom_data: { account_id: account?.id }, status: eventType.slice("subscription.".length), items: [{ price: { id: "pri_test_monthly" } }], current_billing_period: { ends_at: ends } } };
+      const event = { event_id: `evt_status_${index}`, event_type: eventType, occurred_at: new Date((now + index + 1) * 1000).toISOString(), data: { id: `sub_status_${index}`, customer_id: "ctm_status", custom_data: checkout.custom_data, status: eventType.slice("subscription.".length), items: [{ price: { id: "pri_test_monthly" } }], current_billing_period: { ends_at: ends } } };
       const body = JSON.stringify(event);
       expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(body, now + index + 1) }, body })).status).toBe(200);
     }
@@ -284,21 +290,26 @@ describe("Paddle webhooks", () => {
     const account = await env.DB.prepare("SELECT id FROM accounts WHERE email = 'bound-email@example.com'").first<{ id: string }>();
     const checkout = await jsonResponse(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
     await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket, source: "test-tie" }) });
-    const boundEvent = transactionEvent({ id: "sub_bound", customer_id: "ctm_bound", custom_data: { account_id: account?.id } });
+    const boundEvent = transactionEvent({ id: "txn_bound", subscription_id: "sub_bound", customer_id: "ctm_bound", custom_data: checkout.custom_data });
     const boundBody = JSON.stringify(boundEvent);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(boundBody) }, body: boundBody })).status).toBe(200);
     const hijackEvent = transactionEvent({ id: "sub_hijack", email: "bound-email@example.com", customer_id: "ctm_attacker", custom_data: null });
     const hijackBody = JSON.stringify(hijackEvent);
     expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(hijackBody) }, body: hijackBody })).status).toBe(503);
+    // sub_tie has its own checkout: a ticket proves one subscription only (revision 16).
+    const tieCheckout = await jsonResponse(await call("/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "monthly" }) }, token));
+    await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: tieCheckout.ticket, source: "test-tie" }) });
     const tieTime = new Date(now * 1000).toISOString();
-    const first = { event_id: "evt_tie_a", event_type: "subscription.updated", occurred_at: tieTime, data: { id: "sub_tie", customer_id: "ctm_tie", custom_data: { account_id: account?.id }, items: [{ price: { id: "pri_test_monthly" } }], current_billing_period: { ends_at: new Date((now + 10 * 86400) * 1000).toISOString() } } };
+    const first = { event_id: "evt_tie_a", event_type: "subscription.updated", occurred_at: tieTime, data: { id: "sub_tie", customer_id: "ctm_tie", custom_data: tieCheckout.custom_data, items: [{ price: { id: "pri_test_monthly" } }], current_billing_period: { ends_at: new Date((now + 10 * 86400) * 1000).toISOString() } } };
     const second = { ...first, event_id: "evt_tie_b", data: { ...first.data, current_billing_period: { ends_at: new Date((now + 20 * 86400) * 1000).toISOString() } } };
     for (const event of [first, second]) {
       const body = JSON.stringify(event);
       expect((await call("/paddle/webhook", { method: "POST", headers: { "Paddle-Signature": await sign(body) }, body })).status).toBe(200);
     }
-    const row = await env.DB.prepare("SELECT member_until FROM accounts WHERE id = ?").bind(account?.id).first<{ member_until: string }>();
-    expect(Date.parse(row?.member_until ?? "") / 1000).toBe(now + 20 * 86400);
+    // Equal timestamps: the larger event id wins on the subscription row.
+    const row = await env.DB.prepare("SELECT current_period_ends_at, event_id FROM subscriptions WHERE id = 'sub_tie'").first<{ current_period_ends_at: string; event_id: string }>();
+    expect(row?.event_id).toBe("evt_tie_b");
+    expect(Date.parse(row?.current_period_ends_at ?? "") / 1000).toBe(now + 20 * 86400);
   });
 });
 
@@ -321,11 +332,14 @@ describe("checkout and account deletion", () => {
     await call("/auth/request-code", { method: "POST", body: JSON.stringify({ email: "delete@example.com" }) });
     await env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at, attribution) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?, 'hard')")
       .bind("sub_delete", account?.id, "ctm_delete", "pri_test_monthly", new Date((now + 86400) * 1000).toISOString(), now, now).run();
+    now += 1;
+    // Deletion asks Paddle itself (revision 16).
+    paddle.subscriptionsByCustomer.set("ctm_delete", [{ id: "sub_delete", status: "active", scheduledChange: null }]);
     const refused = await call("/account", { method: "DELETE" }, token);
     expect(refused.status).toBe(409);
     expect((await jsonResponse(refused)).error).toBe("subscription_active");
     expect((await env.DB.prepare("SELECT COUNT(*) AS count FROM accounts WHERE email = 'delete@example.com'").first<{ count: number }>())?.count).toBe(1);
-    await env.DB.prepare("UPDATE subscriptions SET status = 'canceled' WHERE id = 'sub_delete'").run();
+    paddle.subscriptionsByCustomer.set("ctm_delete", [{ id: "sub_delete", status: "canceled", scheduledChange: null }]);
     expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
     expect((await env.DB.prepare("SELECT COUNT(*) AS count FROM accounts WHERE email = 'delete@example.com'").first<{ count: number }>())?.count).toBe(0);
     expect((await env.DB.prepare("SELECT COUNT(*) AS count FROM auth_codes WHERE email = 'delete@example.com'").first<{ count: number }>())?.count).toBe(0);
