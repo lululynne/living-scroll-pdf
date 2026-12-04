@@ -2752,4 +2752,74 @@ describe("revision 8: deleted-account cancels reach the cron; a bound customer i
     expect(account.plan).toBe("member");
     expect(account.member_until).toBe(new Date((now + 365 * DAY) * 1000).toISOString());
   });
+  it("customer id bound only to B, new email belongs to unbound A, yearly without custom_data: recorded to B; A deletes without a cancel (revision 9)", async () => {
+    const b = await login("r9-b@example.com");
+    expect((await paddleSubscriptionCreated("r9-b@example.com", "sub_r9_b", "evt_r9_b")).status).toBe(200);
+    const a = await login("r9-a@example.com");
+    const client = trackingPaddle();
+    const payload = paddleEventPayload("evt_r9_yearly", "transaction.completed", {
+      id: "txn_r9_yearly", subscription_id: "sub_r9_yearly", status: "completed", customer_id: "ctm_sub_r9_b",
+      customer: { email: "r9-a@example.com" },
+      items: [{ price: { id: "pri_test_yearly" } }],
+      current_billing_period: { ends_at: new Date((now + 365 * DAY) * 1000).toISOString() },
+    });
+    expect((await sendPaddle(payload, { paddleClient: client })).status).toBe(200);
+    expect(env.DB.prepare("SELECT account_id FROM subscriptions WHERE id = 'sub_r9_yearly'").first().account_id).toBe(b.accountId);
+    const accountA = env.DB.prepare("SELECT plan, paddle_customer_id FROM accounts WHERE id = ?").bind(a.accountId).first();
+    expect(accountA).toEqual({ plan: "free", paddle_customer_id: null });
+    expect(count("entitlements WHERE account_id = ? AND plan = 'member'", a.accountId)).toBe(0);
+    const deleting = trackingPaddle();
+    expect((await call("/account", { method: "DELETE" }, a.token, { paddleClient: deleting })).status).toBe(200);
+    expect(deleting.canceled).toEqual([]);
+    expect(client.canceled).toEqual([]);
+  });
+
+  it("email matches an account bound to another customer id: 503, no third account gets the customer id (revision 9)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await login("r9-x@example.com");
+    expect((await paddleSubscriptionCreated("r9-x@example.com", "sub_r9_x", "evt_r9_x")).status).toBe(200);
+    const c = await login("r9-c@example.com");
+    expect((await paddleSubscriptionCreated("r9-c@example.com", "sub_r9_c", "evt_r9_c")).status).toBe(200);
+    const client = trackingPaddle();
+    const payload = paddleEventPayload("evt_r9_third", "transaction.completed", {
+      id: "txn_r9_third", subscription_id: "sub_r9_third", status: "completed", customer_id: "ctm_r9_unbound",
+      customer: { email: "r9-c@example.com" },
+      current_billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+    });
+    expect((await sendPaddle(payload, { paddleClient: client })).status).toBe(503);
+    expect(count("subscriptions WHERE id = 'sub_r9_third'")).toBe(0);
+    expect(count("accounts WHERE paddle_customer_id = 'ctm_r9_unbound'")).toBe(0);
+    expect(env.DB.prepare("SELECT paddle_customer_id FROM accounts WHERE id = ?").bind(c.accountId).first().paddle_customer_id)
+      .toBe("ctm_sub_r9_c");
+    expect(client.canceled).toEqual([]);
+  });
+
+  it("customer id bound to two accounts, email hits an unbound third: 503, the third is not bound (revision 9)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await login("r9-m1@example.com");
+    expect((await paddleSubscriptionCreated("r9-m1@example.com", "sub_r9_m1", "evt_r9_m1")).status).toBe(200);
+    const m2 = await login("r9-m2@example.com");
+    env.DB.prepare("UPDATE accounts SET paddle_customer_id = 'ctm_sub_r9_m1' WHERE id = ?").bind(m2.accountId).run();
+    const third = await login("r9-third@example.com");
+    const client = trackingPaddle();
+    const payload = paddleEventPayload("evt_r9_multi", "transaction.completed", {
+      id: "txn_r9_multi", subscription_id: "sub_r9_multi", status: "completed", customer_id: "ctm_sub_r9_m1",
+      customer: { email: "r9-third@example.com" },
+      current_billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+    });
+    expect((await sendPaddle(payload, { paddleClient: client })).status).toBe(503);
+    expect(count("subscriptions WHERE id = 'sub_r9_multi'")).toBe(0);
+    expect(env.DB.prepare("SELECT plan, paddle_customer_id FROM accounts WHERE id = ?").bind(third.accountId).first())
+      .toEqual({ plan: "free", paddle_customer_id: null });
+    expect(client.canceled).toEqual([]);
+  });
+
+  it("a transaction event without a subscription id writes no confirmed tombstone when the cancel succeeds (revision 9)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const payload = paddleEventPayload("evt_r9_txn_only", "transaction.completed", {
+      id: "txn_r9_only", status: "completed", customer_id: "ctm_r9_only", custom_data: { account_id: "gone-r9" },
+    });
+    expect((await sendPaddle(payload, { paddleClient: trackingPaddle() })).status).toBe(200);
+    expect(tombstone("txn_r9_only")).toBeNull();
+  });
 });

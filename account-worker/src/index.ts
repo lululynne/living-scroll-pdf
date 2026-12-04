@@ -787,9 +787,14 @@ async function applyPaddleMembership(
     }
   }
   const verifiedCustomAccountId = await verifiedCheckoutAccountId(env.DB, customAccountId(data), priceId ?? "");
-  const account = await findAccount(env.DB, subscriptionId, existingSubscription?.account_id ?? null,
-                                    verifiedCustomAccountId, email, customerId)
-    ?? await accountByBoundCustomer(env.DB, customerId);
+  const owner = await paddleAccountOwner(env.DB, existingSubscription?.account_id ?? null,
+                                         verifiedCustomAccountId, customerId, email);
+  if (owner.kind === "conflict") {
+    await logWebhook(env.DB, eventID, "customer_owner_conflict",
+                     JSON.stringify({ eventType, subscriptionId, customerId, reason: owner.reason }), now);
+    return false;
+  }
+  const account = owner.kind === "account" ? owner.account : null;
   if (!account) {
     // A subscription of this product (its price matched) that no account has
     // and no account could take: no subscription row, no named account, and no
@@ -815,8 +820,13 @@ async function applyPaddleMembership(
     await logWebhook(env.DB, eventID, "invalid_billing_period", JSON.stringify({ eventType, endsAt }), now);
     return false;
   }
+  // A customer id is recorded on this account (account row or subscription
+  // row) only when no other existing account owns it.
+  const customerOwners = customerId ? await customerAccountIds(env.DB, customerId) : [];
+  const customerFree = !!customerId && customerOwners.every((id) => id === account.id);
+  const recordedCustomer = customerFree ? customerId : null;
   if (await accountDeleting(env.DB, account.id)) {
-    return cancelForDeletingAccount(env, services, eventID, eventType, data, account, subscriptionId, priceId, customerId,
+    return cancelForDeletingAccount(env, services, eventID, eventType, data, account, subscriptionId, priceId, recordedCustomer,
                                     endsAt, endSeconds, occurred, now);
   }
   const sameSubscription = existingSubscription?.id === subscriptionId;
@@ -832,9 +842,9 @@ async function applyPaddleMembership(
     : stringValue(data.status)
       || (eventType.startsWith("subscription.") ? eventType.slice("subscription.".length) : "")
       || "completed";
-  const customer = customerId ?? account.paddle_customer_id;
-  const accountCustomer = customerId && (!account.paddle_customer_id || verifiedCustomAccountId === account.id)
-    ? customerId
+  const customer = customerId ? recordedCustomer : account.paddle_customer_id;
+  const accountCustomer = recordedCustomer && (!account.paddle_customer_id || verifiedCustomAccountId === account.id)
+    ? recordedCustomer
     : null;
   const statusUpdate = isTransactionEvent ? "status = subscriptions.status" : "status = excluded.status";
   const accountUpdate = await env.DB.prepare(
@@ -924,7 +934,8 @@ async function cancelForDeletingAccount(
        paddle_customer_id = COALESCE(excluded.paddle_customer_id, subscriptions.paddle_customer_id),
        current_period_ends_at = excluded.current_period_ends_at,
        updated_at = excluded.updated_at`,
-  ).bind(subscriptionId, account.id, customerId ?? account.paddle_customer_id, priceId, status, endsAt, occurred, now, eventID).run();
+  ).bind(subscriptionId, account.id, customerId ?? (eventCustomerMissing(data) ? account.paddle_customer_id : null),
+    priceId, status, endsAt, occurred, now, eventID).run();
   // Only Paddle's cancel answer (or its live read) confirms; the event's own
   // scheduled_change may be older than a later undo.
   try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
@@ -997,11 +1008,60 @@ async function customerAccountIds(db: D1Database, customerId: string): Promise<s
   return rows.map((row) => row.account_id);
 }
 
-/** The one existing account a customer id is bound to; null when unbound or bound to more than one. */
-async function accountByBoundCustomer(db: D1Database, customerId: string | null): Promise<AccountRow | null> {
-  if (!customerId) return null;
-  const ids = await customerAccountIds(db, customerId);
-  return ids.length === 1 ? accountById(db, ids[0]) : null;
+/** The event names no Paddle customer id at all. */
+function eventCustomerMissing(data: Record<string, unknown>): boolean {
+  return !customerIdOf(data);
+}
+
+type PaddleOwner =
+  | { kind: "account"; account: AccountRow }
+  | { kind: "conflict"; reason: string }
+  | { kind: "none" };
+
+/**
+ * The account a Paddle event belongs to, in this order, first match wins:
+ * 1. the account of the local subscription row;
+ * 2. the account a redeemed checkout ticket names (existing);
+ * 3. the one existing account the customer id is bound to (bound to several: conflict);
+ * 4. only when the customer id is bound to no account: the account under the
+ *    email, unless it is bound to another customer id (conflict).
+ * A conflict answers 503 and records nothing.
+ */
+async function paddleAccountOwner(
+  db: D1Database,
+  subscriptionAccountID: string | null,
+  verifiedCustomAccountID: string | null,
+  customerId: string | null,
+  email: string | null,
+): Promise<PaddleOwner> {
+  if (subscriptionAccountID) {
+    const bySubscription = await accountById(db, subscriptionAccountID);
+    if (bySubscription) return { kind: "account", account: bySubscription };
+  }
+  if (verifiedCustomAccountID) {
+    const byTicket = await accountById(db, verifiedCustomAccountID);
+    if (byTicket) return { kind: "account", account: byTicket };
+  }
+  if (customerId) {
+    const ids = await customerAccountIds(db, customerId);
+    if (ids.length > 1) return { kind: "conflict", reason: "customer_bound_to_several_accounts" };
+    if (ids.length === 1) {
+      const byCustomer = await accountById(db, ids[0]);
+      if (byCustomer) return { kind: "account", account: byCustomer };
+    }
+  }
+  if (!email) return { kind: "none" };
+  const byEmail = await db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE email = ?`).bind(email).first<AccountRow>();
+  if (!byEmail) return { kind: "none" };
+  const otherCustomer = await db.prepare(
+    `SELECT 1 AS bound FROM accounts WHERE id = ?1 AND paddle_customer_id IS NOT NULL AND paddle_customer_id <> COALESCE(?2, '')
+     UNION ALL
+     SELECT 1 FROM subscriptions WHERE account_id = ?1 AND source = 'paddle'
+        AND paddle_customer_id IS NOT NULL AND paddle_customer_id <> COALESCE(?2, '')
+     LIMIT 1`,
+  ).bind(byEmail.id, customerId).first();
+  if (otherCustomer) return { kind: "conflict", reason: "email_account_bound_to_other_customer" };
+  return { kind: "account", account: byEmail };
 }
 
 async function accountEmailTaken(db: D1Database, email: string): Promise<boolean> {
@@ -1037,7 +1097,9 @@ async function cancelOrphanSubscription(
     await logWebhook(env.DB, eventID, "orphan_subscription_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
     return false;
   }
-  await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, true);
+  if (realSubscriptionId(eventType, data) === subscriptionId) {
+    await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, true);
+  }
   await logWebhook(env.DB, eventID, "orphan_subscription_canceled", JSON.stringify({ eventType, subscriptionId }), now);
   return true;
 }
@@ -1105,35 +1167,6 @@ async function verifiedCheckoutAccountId(
       ORDER BY used_at DESC LIMIT 1`,
   ).bind(customAccountID, priceId).first<{ account_id: string }>();
   return ticket ? customAccountID : null;
-}
-
-async function findAccount(
-  db: D1Database,
-  subscriptionId: string,
-  subscriptionAccountID: string | null,
-  verifiedCustomAccountID: string | null,
-  email: string | null,
-  customerId: string | null,
-): Promise<AccountRow | null> {
-  if (subscriptionAccountID) {
-    const bySubscription = await accountById(db, subscriptionAccountID);
-    if (bySubscription) return bySubscription;
-  }
-  if (verifiedCustomAccountID) {
-    const byTicket = await accountById(db, verifiedCustomAccountID);
-    if (byTicket) return byTicket;
-  }
-  if (!email) return null;
-  const byEmail = await db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE email = ?`).bind(email).first<AccountRow>();
-  if (!byEmail) return null;
-  if (byEmail.paddle_customer_id && byEmail.paddle_customer_id !== customerId) return null;
-  const bound = await db.prepare(
-    `SELECT paddle_customer_id FROM subscriptions
-      WHERE account_id = ? AND source = 'paddle' AND id <> ? AND paddle_customer_id IS NOT NULL
-      ORDER BY occurred_at DESC LIMIT 1`,
-  ).bind(byEmail.id, subscriptionId).first<{ paddle_customer_id: string }>();
-  if (bound && bound.paddle_customer_id !== customerId) return null;
-  return byEmail;
 }
 
 async function logWebhook(db: D1Database, eventIdValue: string, kind: string, detail: string, now: number): Promise<void> {
