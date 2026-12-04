@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { makeChain, signJws } from "./apple-chain.js";
 import { handleRequest, runScheduled as runScheduledWith } from "../src/index.ts";
 import { FakeEmailSender } from "../src/email.ts";
 import { FakePaddleClient, FetchPaddleClient } from "../src/paddle.ts";
@@ -1299,10 +1300,11 @@ describe("revision 2: cron claims", () => {
     expect((await call("/me", {}, token)).status).toBe(200);
     expect(cloudRow(accountId).purge_claimed_at).toBeNull();
 
-    env.DB.prepare("UPDATE accounts SET plan = 'free', member_until = ? WHERE id = ?").bind(new Date((now - DAY) * 1000).toISOString(), accountId).run();
+    // Revision 18: /me stops a claim while the cloud is still kept (member or in the grace); past the grace it stays.
+    env.DB.prepare("UPDATE accounts SET plan = 'free', member_until = ? WHERE id = ?").bind(new Date((now - 31 * DAY) * 1000).toISOString(), accountId).run();
     setClaim();
     expect((await call("/me", {}, token)).status).toBe(200);
-    expect(cloudRow(accountId).purge_claimed_at).toBe(now); // not active: the claim stays
+    expect(cloudRow(accountId).purge_claimed_at).toBe(now); // grace over: the claim stays
 
     const subscription = activePaddleSubscription(accountId, "sub_cloud_renew");
     const payload = JSON.stringify({
@@ -1808,7 +1810,7 @@ describe("revision 4: renewal racing a started cleanup", () => {
     expect(response.status).toBe(200);
   }
 
-  it("a renewal during the R2 deletes does not stop the purge: no leftover rows, the share link is 404", async () => {
+  it("revision 18: a renewal during the R2 deletes stops the purge; the deleted item's row went with its objects, the share stays", async () => {
     const lapsed = await lapsedWithShare("renew-during-delete@example.com");
     now = lapsed.graceEnds + 1;
     let renewed = false;
@@ -1818,26 +1820,27 @@ describe("revision 4: renewal racing a started cleanup", () => {
         renewed = true;
         await renewByPaddle(lapsed.accountId, "evt_mid_purge");
         expect((await call("/me", {}, lapsed.token)).status).toBe(200);
-        expect(cloudRow(lapsed.accountId).purge_claimed_at).toBe(now);
+        // The webhook batch cleared the claim and the start.
+        expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_claimed_at: null, purge_started_at: null, purge_aborted_at: now });
       }
       return r2.delete(keys);
     };
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const result = await runScheduled({ ...env, SCROLL_CLOUD: bucket }, now);
     expect(renewed).toBe(true);
-    expect(result.purged).toBe(1);
+    expect(result.purged).toBe(0);
     expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
     const list = await call("/cloud/items", {}, lapsed.token);
     expect(list.status).toBe(200);
     expect((await list.json()).items).toEqual([]);
     expect(count("share_items")).toBe(0);
-    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(0);
-    expect((await call(`/s/${lapsed.link.share.slug}/manifest.json`, { headers: { Authorization: `Bearer ${lapsed.link.key}` } })).status).toBe(404);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(1);
     expect(cloudRow(lapsed.accountId).purge_started_at).toBeNull();
-    // Renewed and empty: uploads work again.
+    // Renewed: uploads work again.
     expect((await upload(lapsed.token, png())).status).toBe(201);
   });
 
-  it("a purge that fails after the start keeps writes frozen and finishes on the next run, even after renewal", async () => {
+  it("revision 18: a purge that fails after the start is aborted by a renewal and the originals stay", async () => {
     const lapsed = await lapsedWithShare("resume-started@example.com");
     now = lapsed.graceEnds + 1;
     r2.failDeleteFor = `u/${lapsed.accountId}/`;
@@ -1850,18 +1853,15 @@ describe("revision 4: renewal racing a started cleanup", () => {
 
     makeDesktopMember(lapsed.accountId, now + 30 * DAY);
     expect((await call("/me", {}, lapsed.token)).status).toBe(200);
-    expect(cloudRow(lapsed.accountId).purge_started_at).toBe(now);
-    const blocked = await upload(lapsed.token, png());
-    expect(blocked.status).toBe(409);
-    expect((await call("/cloud/shares", { method: "POST", body: JSON.stringify({ item_ids: [lapsed.item.id] }) }, lapsed.token)).status).toBe(409);
+    expect(cloudRow(lapsed.accountId)).toMatchObject({ purge_started_at: null, purge_claimed_at: null, purge_aborted_at: now });
 
     now += 60;
     const second = await runScheduled(env, now);
-    expect(second.purged).toBe(1);
-    expect(r2.keysFor(lapsed.accountId)).toHaveLength(0);
-    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(0);
-    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(0);
-    expect(cloudRow(lapsed.accountId).purge_started_at).toBeNull();
+    expect(second.purged).toBe(0);
+    expect(r2.objects.has(`u/${lapsed.accountId}/${lapsed.item.id}/original`)).toBe(true);
+    expect(count("cloud_items WHERE account_id = ?", lapsed.accountId)).toBe(1);
+    expect(count("share_packages WHERE account_id = ?", lapsed.accountId)).toBe(1);
+    expect((await upload(lapsed.token, png())).status).toBe(201);
   });
 });
 
@@ -2208,7 +2208,8 @@ describe("revision 6", () => {
     expect((await runScheduled(env, now)).purged).toBe(0);
     env.DB.failBatch = null;
     expect(cloudRow(session.accountId).purge_started_at).toBe(now);
-    expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(1);
+    // Revision 18: an item's row goes right after its objects, in the R2 batch, not in the final batch.
+    expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(0);
     expect(count("share_packages WHERE id = ? AND expires_at IS NULL", link.share.id)).toBe(1);
 
     makeDesktopMember(session.accountId, now + 30 * DAY);
@@ -2220,7 +2221,9 @@ describe("revision 6", () => {
     expect(await usage.json()).toMatchObject({ used_bytes: 0, item_count: 0 });
     expect((await call(`/s/${link.share.slug}/manifest.json`, { headers: { Authorization: `Bearer ${link.key}` } })).status).toBe(404);
 
-    expect((await runScheduled(env, now + 60)).purged).toBe(1);
+    // Revision 18: a member again, so the started purge is aborted instead of finished.
+    expect((await runScheduled(env, now + 60)).purged).toBe(0);
+    expect(cloudRow(session.accountId)).toMatchObject({ purge_started_at: null, purge_claimed_at: null, purge_aborted_at: now + 60 });
     expect((await upload(session.token, png())).status).toBe(201);
     const after = await (await call("/cloud/usage", {}, session.token)).json();
     expect(after).toMatchObject({ used_bytes: 64, item_count: 1 });
@@ -2239,7 +2242,8 @@ describe("revision 5: reads during a started purge", () => {
     env.DB.failBatch = null;
     expect(r2.keysFor(session.accountId)).toHaveLength(0);
     expect(cloudRow(session.accountId).purge_started_at).toBe(now);
-    expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(1);
+    // Revision 18: the item's row went with its objects.
+    expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(0);
 
     makeDesktopMember(session.accountId, now + 30 * DAY);
     const list = await call("/cloud/items", {}, session.token);
@@ -2259,10 +2263,10 @@ describe("revision 5: reads during a started purge", () => {
     const mcp = await mcpCall("tools/call", { name: "get_share_manifest", arguments: { url_or_slug: slug, key: link.key } });
     expect(mcp.result.isError).toBe(true);
 
-    // The next run finishes, and with the purge done the account reads normally again.
-    expect((await runScheduled(env, now + 60)).purged).toBe(1);
+    // Revision 18: the next run sees a member and aborts the purge; the account reads normally again.
+    expect((await runScheduled(env, now + 60)).purged).toBe(0);
     expect(count("cloud_items WHERE account_id = ?", session.accountId)).toBe(0);
-    expect(cloudRow(session.accountId).purge_started_at).toBeNull();
+    expect(cloudRow(session.accountId)).toMatchObject({ purge_started_at: null, purge_aborted_at: now + 60 });
     expect((await upload(session.token, png())).status).toBe(201);
     expect((await (await call("/cloud/items", {}, session.token)).json()).items).toHaveLength(1);
   });
@@ -3826,5 +3830,139 @@ describe("revision 17: customer ids outlive the account, deletion asks by subscr
     await runScheduled(env, now + 62 * DAY);
     expect(r2.objects.has(`u/${accountId}/${item.id}/original`)).toBe(true);
     expect(cloudRow(accountId)?.notice_grace_ends_at ?? null).toBeNull();
+  });
+});
+
+describe("revision 18: cloud retention only grows; only a refund or revocation shortens it", () => {
+  const appleChain = makeChain();
+  const APPLE_PRODUCT = "io.github.lululynne.livingscrollpdf.ios.member.monthly";
+  function appleNotify(type, accountId, original, expiresAt, renewal = {}) {
+    const transaction = {
+      transactionId: `tx_${crypto.randomUUID()}`, originalTransactionId: original, bundleId: env.APPLE_BUNDLE_ID,
+      productId: APPLE_PRODUCT, expiresDate: expiresAt * 1000, appAccountToken: accountId, environment: "Sandbox",
+      signedDate: now * 1000,
+    };
+    const payload = {
+      notificationType: type, notificationUUID: crypto.randomUUID(), signedDate: now * 1000,
+      data: {
+        bundleId: env.APPLE_BUNDLE_ID, environment: "Sandbox",
+        signedTransactionInfo: signJws(transaction, appleChain),
+        signedRenewalInfo: signJws({ originalTransactionId: original, autoRenewStatus: 1, environment: "Sandbox", ...renewal }, appleChain),
+      },
+    };
+    return handleRequest(request("/apple/notifications", { method: "POST", body: JSON.stringify({ signedPayload: signJws(payload, appleChain) }) }),
+      env, () => now, { emailSender, paddleClient: paddle, appleRootDer: appleChain.rootDer });
+  }
+  const retain = (id) => env.DB.prepare("SELECT cloud_retain_until FROM accounts WHERE id = ?").bind(id).first().cloud_retain_until;
+  const original = (accountId, itemId) => r2.objects.has(`u/${accountId}/${itemId}/original`);
+
+  it("codex review 15 case 1: a yearly end held only by the old account row survives a monthly webhook; the cron keeps the original", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const email = "r18-legacy@example.com";
+    const { token, accountId } = await login(email);
+    const yearlyEnds = now + 365 * DAY;
+    makeDesktopMember(accountId, yearlyEnds); // old entitlement: no subscription row
+    const item = await uploaded(token);
+    const monthly = await redeemedCheckout(token);
+    expect((await sendPaddle(JSON.stringify({
+      event_id: "evt_r18_monthly", event_type: "subscription.created", occurred_at: new Date(now * 1000).toISOString(),
+      data: {
+        id: "sub_r18_monthly", status: "active", customer_id: "ctm_r18_legacy", customer: { email }, custom_data: monthly,
+        items: [{ price: { id: "pri_test_monthly" } }],
+        current_billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+      },
+    }))).status).toBe(200);
+    expect(retain(accountId)).toBe(yearlyEnds);
+    // Past the monthly end plus the 30 day grace: the yearly end still keeps the cloud.
+    await runScheduled(env, now + 61 * DAY);
+    expect(original(accountId, item.id)).toBe(true);
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(1);
+    // Past the yearly end plus the grace it goes.
+    expect((await runScheduled(env, yearlyEnds + 30 * DAY + 1)).purged).toBe(1);
+    expect(original(accountId, item.id)).toBe(false);
+  });
+
+  it("codex review 15 case 2: an Apple renewal during the cron's R2 deletes stops it before the next batch", async () => {
+    const { token, accountId } = await login("r18-apple-race@example.com");
+    expect((await appleNotify("SUBSCRIBED", accountId, "orig_r18_race", now + DAY)).status).toBe(200);
+    expect((await call("/me", {}, token)).status).toBe(200);
+    const ids = Array.from({ length: 120 }, (_, i) => `r18-item-${String(i).padStart(3, "0")}`);
+    for (const id of ids) rawItem(accountId, id);
+    now = START + DAY + 30 * DAY + 1;
+    let calls = 0;
+    const bucket = Object.create(r2);
+    bucket.delete = async (keys) => {
+      calls += 1;
+      if (calls === 1) expect((await appleNotify("DID_RENEW", accountId, "orig_r18_race", now + 30 * DAY)).status).toBe(200);
+      return r2.delete(keys);
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await runScheduled({ ...env, SCROLL_CLOUD: bucket }, now);
+    expect(result.purged).toBe(0);
+    expect(calls).toBe(1); // no R2 delete after the renewal
+    const kept = ids.filter((id) => original(accountId, id));
+    expect(kept).toHaveLength(70); // the first batch of 50 was already on its way
+    // Rows follow the objects: the 50 deleted are gone, the 70 kept remain.
+    expect(count("cloud_items WHERE account_id = ?", accountId)).toBe(70);
+    expect(cloudRow(accountId)).toMatchObject({ purge_claimed_at: null, purge_started_at: null, purge_aborted_at: now });
+    // Later runs leave the renewed account alone.
+    await runScheduled(env, now + DAY);
+    expect(ids.filter((id) => original(accountId, id))).toHaveLength(70);
+  });
+
+  it("codex review 15 case 3: a 16 day Apple billing grace keeps the cloud 16 days longer after GRACE_PERIOD_EXPIRED", async () => {
+    const { token, accountId } = await login("r18-grace@example.com");
+    const expires = now + DAY;
+    const graceEnds = expires + 16 * DAY;
+    expect((await appleNotify("SUBSCRIBED", accountId, "orig_r18_grace", expires)).status).toBe(200);
+    const item = await uploaded(token);
+    now = expires + 60;
+    expect((await appleNotify("DID_FAIL_TO_RENEW", accountId, "orig_r18_grace", expires, { gracePeriodExpiresDate: graceEnds * 1000 })).status).toBe(200);
+    now = graceEnds + 60;
+    expect((await appleNotify("GRACE_PERIOD_EXPIRED", accountId, "orig_r18_grace", expires, { autoRenewStatus: 0 })).status).toBe(200);
+    // Membership shows the real end; the cloud keeps the grace end.
+    expect(env.DB.prepare("SELECT plan, member_until FROM entitlements WHERE account_id = ? AND platform = 'ios'").bind(accountId).first())
+      .toEqual({ plan: "free", member_until: new Date(expires * 1000).toISOString() });
+    expect(retain(accountId)).toBe(graceEnds);
+    await runScheduled(env, expires + 30 * DAY + 1);
+    expect(original(accountId, item.id)).toBe(true);
+    await runScheduled(env, graceEnds + 30 * DAY - 60);
+    expect(original(accountId, item.id)).toBe(true);
+    expect((await runScheduled(env, graceEnds + 30 * DAY + 1)).purged).toBe(1);
+    expect(original(accountId, item.id)).toBe(false);
+  });
+
+  it("an Apple refund shortens retention to the refund; an expiry does not; a Paddle end stays", async () => {
+    const { token, accountId } = await login("r18-refund@example.com");
+    const expires = now + 30 * DAY;
+    expect((await appleNotify("SUBSCRIBED", accountId, "orig_r18_refund", expires)).status).toBe(200);
+    const item = await uploaded(token);
+    expect(retain(accountId)).toBe(expires);
+    now += DAY;
+    const refundedAt = now;
+    expect((await appleNotify("REFUND", accountId, "orig_r18_refund", expires)).status).toBe(200);
+    expect(retain(accountId)).toBe(refundedAt);
+    await runScheduled(env, refundedAt + 30 * DAY - 60);
+    expect(original(accountId, item.id)).toBe(true);
+    expect((await runScheduled(env, refundedAt + 30 * DAY + 1)).purged).toBe(1);
+    expect(original(accountId, item.id)).toBe(false);
+
+    // A refund does not drop the Paddle side, even one only an old account row held.
+    const other = await login("r18-refund-paddle@example.com");
+    now = START;
+    makeDesktopMember(other.accountId, now + 365 * DAY);
+    activePaddleSubscription(other.accountId, "sub_r18_refund");
+    expect((await sendPaddle(JSON.stringify({
+      event_id: "evt_r18_refund_paddle", event_type: "subscription.updated", occurred_at: new Date(now * 1000).toISOString(),
+      data: {
+        id: "sub_r18_refund", status: "active", customer_id: "ctm_r18_refund", custom_data: { account_id: other.accountId },
+        items: [{ price: { id: "pri_test_monthly" } }],
+        current_billing_period: { ends_at: new Date((now + 30 * DAY) * 1000).toISOString() },
+      },
+    }))).status).toBe(200);
+    expect(retain(other.accountId)).toBe(now + 365 * DAY);
+    expect((await appleNotify("SUBSCRIBED", other.accountId, "orig_r18_refund_b", now + 30 * DAY)).status).toBe(200);
+    expect((await appleNotify("REVOKE", other.accountId, "orig_r18_refund_b", now + 30 * DAY)).status).toBe(200);
+    expect(retain(other.accountId)).toBe(now + 365 * DAY);
   });
 });

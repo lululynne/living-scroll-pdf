@@ -42,8 +42,8 @@ import {
   chunks,
   cloudRowDeletes,
   purgeAccountObjects,
-  releasePurgeClaim,
-  releasePurgeClaimStatement,
+  abortPurgeStatement,
+  cloudAccessFrom,
   type MembershipSnapshot,
 } from "./cloud-common";
 import { PUBLIC_HEADERS, handleMcp, handleShareDoor } from "./share";
@@ -465,16 +465,22 @@ async function me(request: Request, env: Env, now: number, origin: string): Prom
   if (session instanceof Response) return session;
   const account = await accountById(env.DB, session.account.id);
   if (!account) return json({ error: "unauthorized" }, 401, origin);
-  await releasePurgeClaimIfActive(env.DB, account.id, now);
+  await abortPurgeIfRetained(env.DB, account.id, now);
   return json(await mePayload(env.DB, account, now, iosViewEnvironment(request)), 200, origin);
 }
 
-/** /me saw the account active again: a pending cron purge claim must not go ahead. */
-async function releasePurgeClaimIfActive(db: D1Database, accountId: string, now: number): Promise<void> {
-  const claim = await db.prepare("SELECT purge_claimed_at FROM cloud_accounts WHERE account_id = ? AND purge_claimed_at IS NOT NULL")
-    .bind(accountId).first<{ purge_claimed_at: number }>();
-  if (!claim) return;
-  if ((await cloudMembership(db, accountId, now))?.active) await releasePurgeClaim(db, accountId);
+/**
+ * /me saw the account's cloud still kept (member, or within cloud_retain_until
+ * plus the grace): a cron purge claim, or a purge already deleting, stops.
+ */
+async function abortPurgeIfRetained(db: D1Database, accountId: string, now: number): Promise<void> {
+  const mark = await db.prepare(
+    "SELECT 1 AS marked FROM cloud_accounts WHERE account_id = ? AND (purge_claimed_at IS NOT NULL OR purge_started_at IS NOT NULL)",
+  ).bind(accountId).first();
+  if (!mark) return;
+  if (cloudAccessFrom(await cloudMembership(db, accountId, now), now).state !== "none") {
+    await abortPurgeStatement(db, accountId, now).run();
+  }
 }
 
 async function accountById(db: D1Database, accountId: string): Promise<AccountRow | null> {
@@ -503,8 +509,8 @@ async function cloudMembershipMany(db: D1Database, accountIds: string[], now: nu
   const result = new Map<string, MembershipSnapshot | null>();
   for (const part of chunks([...new Set(accountIds)], 50)) {
     const placeholders = part.map(() => "?").join(", ");
-    const accounts = await db.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE id IN (${placeholders})`)
-      .bind(...part).all<AccountRow>();
+    const accounts = await db.prepare(`SELECT ${ACCOUNT_COLUMNS}, cloud_retain_until FROM accounts WHERE id IN (${placeholders})`)
+      .bind(...part).all<AccountRow & { cloud_retain_until: number | null }>();
     const ios = await db.prepare(
       `SELECT account_id, plan, member_until FROM entitlements WHERE platform = 'ios' AND account_id IN (${placeholders})`,
     ).bind(...part).all<{ account_id: string; plan: string; member_until: string | null }>();
@@ -520,8 +526,11 @@ async function cloudMembershipMany(db: D1Database, accountIds: string[], now: nu
         .map((row) => untilSeconds(row.current_period_ends_at)).filter((value): value is number => value !== null);
       const active = membershipIsActive(account, now) || paddleEnds.some((end) => end > now)
         || rows.some((row) => iosIsActive(row, now));
-      const ends = [untilSeconds(account.member_until), ...paddleEnds, ...rows.map((row) => untilSeconds(row.member_until))]
-        .filter((value): value is number => value !== null);
+      // cloud_retain_until (revision 18) holds every end ever written, so a
+      // write that moved an end earlier never brings the cleanup forward.
+      const ends = [untilSeconds(account.member_until), ...paddleEnds, ...rows.map((row) => untilSeconds(row.member_until)),
+        account.cloud_retain_until]
+        .filter((value): value is number => value !== null && value > 0);
       result.set(account.id, { email: account.email, active, endsAt: ends.length > 0 ? Math.max(...ends) : null });
     }
   }
@@ -1072,6 +1081,9 @@ async function applyPaddleMembership(
       keep(endsAt, existing?.current_period_ends_at), keep(occurred, existing?.occurred_at),
       now, keep<string | null>(eventID, existing?.event_id), rowAttribution,
       keep(cancelScheduled, existing?.cancel_scheduled)),
+    // Cloud retention first, while the account row still holds its old end:
+    // it only grows (an older account-level end with no subscription row is kept).
+    ...[...new Set([account.id, rowAccount])].flatMap((owner) => paddleRetainStatements(db, owner)),
     // Membership is recomputed from every Paddle subscription row of the
     // account (this one just written): the latest end wins, so an event of
     // one subscription never cuts short another. Only the event bookkeeping
@@ -1104,12 +1116,64 @@ async function applyPaddleMembership(
          event_at = CASE WHEN ${ENTITLEMENT_EVENT_NEWER_SQL} THEN excluded.event_at ELSE entitlements.event_at END,
          updated_at = excluded.updated_at`,
     ).bind(account.id, null, null, paddleWillRenew(status), occurred, eventID, now),
-    // A membership that still runs (on any subscription) stops a pending cloud purge.
-    db.prepare(`UPDATE cloud_accounts SET purge_claimed_at = NULL
-       WHERE account_id = ?1 AND purge_claimed_at IS NOT NULL AND purge_started_at IS NULL
-         AND ${PADDLE_MEMBER_END_SQL} > ?2`).bind(account.id, now),
+    // Any membership write stops a cloud cleanup in the same batch; the cron decides again.
+    ...[...new Set([account.id, rowAccount])].map((owner) => abortPurgeStatement(db, owner, now)),
   );
   return write();
+}
+
+/** SQL for a text timestamp column in unix seconds (NULL when not a time). */
+const secondsSql = (column: string) => `CAST(strftime('%s', ${column}) AS INTEGER)`;
+
+/**
+ * Cloud retention, Paddle side (revision 18). Runs after the subscription row
+ * is written and before the account end is recomputed: the MAX of the old
+ * Paddle retention, the old account and desktop ends, and every Paddle
+ * subscription row. Then merged into cloud_retain_until with MAX. Neither
+ * value ever goes down here.
+ */
+function paddleRetainStatements(db: D1Database, accountId: string): D1PreparedStatement[] {
+  return [
+    db.prepare(`UPDATE accounts SET cloud_retain_paddle_until = NULLIF((SELECT MAX(COALESCE(value, 0)) FROM (
+         SELECT accounts.cloud_retain_paddle_until AS value
+         UNION ALL SELECT ${secondsSql("accounts.member_until")}
+         UNION ALL SELECT ${secondsSql("e.member_until")} FROM entitlements e
+           WHERE e.account_id = accounts.id AND e.platform = 'desktop'
+         UNION ALL SELECT ${secondsSql("s.current_period_ends_at")} FROM subscriptions s
+           WHERE s.account_id = accounts.id AND s.source = 'paddle')), 0)
+       WHERE id = ?1`).bind(accountId),
+    db.prepare(`UPDATE accounts SET cloud_retain_until = NULLIF(MAX(COALESCE(cloud_retain_until, 0), COALESCE(cloud_retain_paddle_until, 0)), 0)
+       WHERE id = ?1`).bind(accountId),
+  ];
+}
+
+/**
+ * Cloud retention, Apple side. "extend" merges an end in with MAX. Only a
+ * refund or revocation passes "recompute" (REFUND, REVOKE, or a transaction
+ * carrying revocationDate): cloud_retain_until becomes the MAX of the Paddle
+ * retention and every end still recorded, Apple rows as just written.
+ */
+type AppleRetain = { kind: "extend"; until: number } | { kind: "recompute" };
+
+function appleRetainStatement(db: D1Database, accountId: string, retain: AppleRetain): D1PreparedStatement {
+  if (retain.kind === "extend") {
+    return db.prepare("UPDATE accounts SET cloud_retain_until = MAX(COALESCE(cloud_retain_until, 0), ?2) WHERE id = ?1")
+      .bind(accountId, retain.until);
+  }
+  return db.prepare(`UPDATE accounts SET cloud_retain_until = NULLIF((SELECT MAX(COALESCE(value, 0)) FROM (
+       SELECT accounts.cloud_retain_paddle_until AS value
+       UNION ALL SELECT ${secondsSql("accounts.member_until")}
+       UNION ALL SELECT ${secondsSql("e.member_until")} FROM entitlements e WHERE e.account_id = accounts.id
+       UNION ALL SELECT ${secondsSql("s.current_period_ends_at")} FROM subscriptions s
+         WHERE s.account_id = accounts.id AND s.source = 'paddle')), 0)
+     WHERE id = ?1`).bind(accountId);
+}
+
+/** The later of an Apple expiry and the renewal's billing grace end, unix seconds. */
+function appleRetainUntil(expiresMillis: number | null, renewal: Record<string, unknown>, now: number): AppleRetain {
+  const grace = millisValue(renewal.gracePeriodExpiresDate);
+  const ends = [expiresMillis, grace].filter((value): value is number => value !== null).map((value) => Math.floor(value / 1000));
+  return { kind: "extend", until: ends.length > 0 ? Math.max(...ends) : now };
 }
 
 /**
@@ -1733,12 +1797,14 @@ async function saveIosEntitlement(
   eventID: string,
   environment: string | null,
   now: number,
+  retain: AppleRetain,
 ): Promise<void> {
   const storedEnvironment = storedAppleEnvironment(environment);
   const renewalAt = willRenew === null ? null : eventAt;
   const renewalId = willRenew === null ? null : eventID;
   try {
-    await db.prepare(
+    // One batch: the entitlement, the cloud retention, and stopping any cloud cleanup.
+    await db.batch([db.prepare(
       `INSERT INTO entitlements (
          account_id, platform, environment, source, plan, member_until, will_renew,
          original_transaction_id, event_at, event_id, renewal_event_at, renewal_event_id, updated_at
@@ -1755,13 +1821,14 @@ async function saveIosEntitlement(
          renewal_event_id = CASE WHEN ${RENEWAL_FROM_MEMBERSHIP_SQL} THEN excluded.event_id ELSE entitlements.renewal_event_id END,
          updated_at = CASE WHEN ${MEMBERSHIP_NEWER_SQL} OR ${RENEWAL_FROM_MEMBERSHIP_SQL} THEN excluded.updated_at ELSE entitlements.updated_at END
        WHERE ${MEMBERSHIP_NEWER_SQL} OR ${RENEWAL_FROM_MEMBERSHIP_SQL}`,
-    ).bind(accountId, storedEnvironment, plan, memberUntil, willRenew, original, eventAt, eventID, renewalAt, renewalId, now).run();
+    ).bind(accountId, storedEnvironment, plan, memberUntil, willRenew, original, eventAt, eventID, renewalAt, renewalId, now),
+      appleRetainStatement(db, accountId, retain),
+      abortPurgeStatement(db, accountId, now),
+    ]);
   } catch (error) {
     if (isIosOriginalConflict(error) || isIosEnvironmentKeyConflict(error)) throw new IosOriginalOwnedError();
     throw error;
   }
-  // Apple transaction or notification renewing the membership stops a pending cloud purge.
-  if (plan === "member") await releasePurgeClaim(db, accountId);
 }
 
 async function touchIosRenewal(
@@ -1884,7 +1951,8 @@ async function appleTransaction(
   const revocation = millisValue(payload.revocationDate);
   try {
     if (revocation !== null) {
-      await saveIosEntitlement(env.DB, session.account.id, "free", isoFromMillis(now * 1000), 0, original, signedDate, transactionId, environment, now);
+      await saveIosEntitlement(env.DB, session.account.id, "free", isoFromMillis(now * 1000), 0, original, signedDate, transactionId, environment, now,
+        { kind: "recompute" });
     } else {
       const expires = millisValue(payload.expiresDate);
       if (expires === null) {
@@ -1893,7 +1961,7 @@ async function appleTransaction(
         const member = Math.floor(expires / 1000) > now;
         await saveIosEntitlement(
           env.DB, session.account.id, member ? "member" : "free", isoFromMillis(expires), member ? 1 : 0,
-          original, signedDate, transactionId, environment, now,
+          original, signedDate, transactionId, environment, now, appleRetainUntil(expires, {}, now),
         );
       }
     }
@@ -2030,7 +2098,8 @@ async function applyAppleNotification(
       return;
     }
     const member = Math.floor(expires / 1000) > now;
-    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(expires), renew ?? 1, original, signedDate, notificationUUID, environment, now);
+    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(expires), renew ?? 1, original, signedDate, notificationUUID, environment, now,
+      appleRetainUntil(expires, renewal, now));
     return;
   }
   if (notificationType === "DID_CHANGE_RENEWAL_STATUS") {
@@ -2043,7 +2112,9 @@ async function applyAppleNotification(
   }
   if (notificationType === "EXPIRED" || notificationType === "GRACE_PERIOD_EXPIRED") {
     const expires = millisValue(transaction.expiresDate);
-    await saveIosEntitlement(db, accountId, "free", expires === null ? isoFromMillis(now * 1000) : isoFromMillis(expires), 0, original, signedDate, notificationUUID, environment, now);
+    // Membership shows the real end; the cloud keeps the billing grace end it already holds.
+    await saveIosEntitlement(db, accountId, "free", expires === null ? isoFromMillis(now * 1000) : isoFromMillis(expires), 0, original, signedDate, notificationUUID, environment, now,
+      appleRetainUntil(expires, renewal, now));
     return;
   }
   if (notificationType === "DID_FAIL_TO_RENEW") {
@@ -2056,11 +2127,14 @@ async function applyAppleNotification(
       return;
     }
     const member = Math.floor(until / 1000) > now;
-    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(until), renew, original, signedDate, notificationUUID, environment, now);
+    await saveIosEntitlement(db, accountId, member ? "member" : "free", isoFromMillis(until), renew, original, signedDate, notificationUUID, environment, now,
+      appleRetainUntil(until, renewal, now));
     return;
   }
   if (notificationType === "REFUND" || notificationType === "REVOKE") {
-    await saveIosEntitlement(db, accountId, "free", isoFromMillis(now * 1000), 0, original, signedDate, notificationUUID, environment, now);
+    // The only Apple events that may shorten cloud retention.
+    await saveIosEntitlement(db, accountId, "free", isoFromMillis(now * 1000), 0, original, signedDate, notificationUUID, environment, now,
+      { kind: "recompute" });
     return;
   }
   await logWebhook(db, notificationUUID, "apple_notification_ignored", JSON.stringify({ notificationType, original }), now);

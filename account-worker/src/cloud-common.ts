@@ -197,7 +197,7 @@ export function notPurgingSql(column: string): string {
 /**
  * SQL that is true while cloud writes for account ?1 must be refused:
  * account deletion has started, a fresh cron purge claim holds it, or a purge
- * has started deleting objects (it runs to the end, so nothing new may be booked).
+ * has started deleting objects (nothing new may be booked until it ends or a membership write aborts it).
  * ?2 is the oldest purge_claimed_at that still counts (now - 30 minutes).
  */
 export const CLOUD_FROZEN_SQL = `EXISTS (SELECT 1 FROM cloud_accounts
@@ -210,19 +210,18 @@ export async function cloudWritesFrozen(db: D1Database, accountId: string, now: 
 }
 
 /**
- * Renewal or restored membership: drop a cron purge claim so the cleanup stops.
- * A purge that has started deleting objects (purge_started_at) is not stopped:
- * the grace period is over, and stopping halfway would leave rows without files.
+ * A membership write (revision 18): stop any cron cleanup of this account. The
+ * claim and the start are both cleared; a purge that had started is marked
+ * aborted (purge_aborted_at). The cron checks the marks before every R2
+ * delete and stops once they are gone; its next run decides again from
+ * cloud_retain_until. Meant to go into the same D1 batch as the write.
  */
-export async function releasePurgeClaim(db: D1Database, accountId: string): Promise<void> {
-  await releasePurgeClaimStatement(db, accountId).run();
-}
-
-/** releasePurgeClaim as a statement, for a caller that writes in one batch. */
-export function releasePurgeClaimStatement(db: D1Database, accountId: string): D1PreparedStatement {
-  return db.prepare(`UPDATE cloud_accounts SET purge_claimed_at = NULL
-     WHERE account_id = ? AND purge_claimed_at IS NOT NULL AND purge_started_at IS NULL`)
-    .bind(accountId);
+export function abortPurgeStatement(db: D1Database, accountId: string, now: number): D1PreparedStatement {
+  return db.prepare(`UPDATE cloud_accounts
+      SET purge_aborted_at = CASE WHEN purge_started_at IS NOT NULL THEN ?2 ELSE purge_aborted_at END,
+          purge_claimed_at = NULL, purge_started_at = NULL, updated_at = ?2
+    WHERE account_id = ?1 AND (purge_claimed_at IS NOT NULL OR purge_started_at IS NOT NULL)`)
+    .bind(accountId, now);
 }
 
 /** True once DELETE /account has started for this account. */

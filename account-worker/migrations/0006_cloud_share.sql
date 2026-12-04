@@ -38,12 +38,16 @@ CREATE TABLE IF NOT EXISTS cloud_accounts (
   -- purchase is refused. Cleared only by the final batch that removes the account.
   deleting_at INTEGER,
   -- The cron has claimed this account for cleanup after the grace period.
-  -- Renewal paths set it back to NULL while purge_started_at is NULL.
+  -- Every membership write sets it back to NULL in its own batch.
   -- Older than 30 minutes = stale.
   purge_claimed_at INTEGER,
-  -- Written under the claim right before the first R2 delete. From then on the
-  -- purge runs to the end (renewal no longer stops it) and cloud writes stay frozen.
-  purge_started_at INTEGER
+  -- Written under the claim right before the first R2 delete; cloud writes stay
+  -- frozen while it is set. A membership write clears it too (revision 18): the
+  -- cron checks before every R2 batch and stops.
+  purge_started_at INTEGER,
+  -- A membership write found a claim or a started purge and stopped it
+  -- (revision 18). The next cron run decides again from cloud_retain_until.
+  purge_aborted_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS share_packages (
@@ -185,3 +189,30 @@ INSERT OR IGNORE INTO account_paddle_customers (account_id, customer_id, first_s
   SELECT s.account_id, s.paddle_customer_id, COALESCE(s.updated_at, 0)
     FROM subscriptions s JOIN accounts a ON a.id = s.account_id
    WHERE s.source = 'paddle' AND s.paddle_customer_id IS NOT NULL;
+
+-- Cloud retention (revision 18). Unix seconds. Deleting cloud originals cannot
+-- be undone, so cleanup reads these, not the membership shown to the customer:
+-- the cron deletes only once cloud_retain_until + 30 days has passed.
+-- cloud_retain_until only grows: every membership write (Paddle webhook, Apple
+-- transaction or notification) merges its end in with MAX. The one exception is
+-- an Apple refund or revocation (REFUND, REVOKE, a transaction with
+-- revocationDate), which recomputes it from what is left.
+-- cloud_retain_paddle_until is the Paddle side alone (also only grows), so an
+-- Apple refund never drops a Paddle end that only an older account row held.
+ALTER TABLE accounts ADD COLUMN cloud_retain_until INTEGER;
+ALTER TABLE accounts ADD COLUMN cloud_retain_paddle_until INTEGER;
+
+UPDATE accounts SET cloud_retain_paddle_until = (
+  SELECT MAX(value) FROM (
+    SELECT CAST(strftime('%s', accounts.member_until) AS INTEGER) AS value
+    UNION ALL SELECT CAST(strftime('%s', e.member_until) AS INTEGER) FROM entitlements e
+      WHERE e.account_id = accounts.id AND e.platform = 'desktop'
+    UNION ALL SELECT CAST(strftime('%s', s.current_period_ends_at) AS INTEGER) FROM subscriptions s
+      WHERE s.account_id = accounts.id AND s.source = 'paddle'
+  ));
+UPDATE accounts SET cloud_retain_until = (
+  SELECT MAX(value) FROM (
+    SELECT accounts.cloud_retain_paddle_until AS value
+    UNION ALL SELECT CAST(strftime('%s', e.member_until) AS INTEGER) FROM entitlements e
+      WHERE e.account_id = accounts.id AND e.platform = 'ios'
+  ));

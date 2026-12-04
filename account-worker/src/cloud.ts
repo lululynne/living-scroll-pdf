@@ -36,6 +36,8 @@ import {
   type MembershipLookup,
   type SharePackageRow,
   cleanTitle,
+  abortPurgeStatement,
+  CLOUD_GRACE_SECONDS,
 } from "./cloud-common";
 import { ZIP_MAX_BYTES, ZIP_MAX_ENTRIES, crc32Final, crc32Update, uniqueZipNames, zipStream } from "./zip";
 
@@ -696,8 +698,16 @@ export type MaintenanceResult = {
 const MAINTENANCE_PAGE = 100;
 /** Workers allow 1000 D1 queries per invocation. Keep a margin. */
 const MAINTENANCE_QUERY_BUDGET = 900;
-/** Upper bound of D1 statements one account can use (a purge uses 13, 14 when it fails and releases). */
-const MAINTENANCE_ACCOUNT_COST = 16;
+/**
+ * Upper bound of D1 statements one account can use. A purge: claim 1,
+ * membership 3, start 1, scope 1, per R2 batch a check plus two row deletes
+ * (3 x PURGE_BATCHES_PER_RUN = 12), final batch 6, abort or release 1 = 25.
+ */
+const MAINTENANCE_ACCOUNT_COST = 28;
+/** Items whose objects one R2 delete removes (two keys each). Their rows go right after, so a later run resumes past them. */
+const PURGE_BATCH_ITEMS = 50;
+/** R2 batches one account gets per run; the rest waits for the next run (purge_started_at stays). */
+const PURGE_BATCHES_PER_RUN = 4;
 const MAINTENANCE_CURSOR = "account_cursor";
 /** Stuck deletions finished per run, and the D1 statements one may use (lookups plus the row batch). */
 const DELETION_RESUME_PAGE = 10;
@@ -810,14 +820,21 @@ export async function runCloudMaintenance(
   }
   const activeWithMarks = ids.filter((id) => {
     const mark = marks.get(id);
-    return memberships.get(id)?.active && mark && mark.purge_started_at === null
-      && (mark.notice_grace_ends_at !== null || mark.purge_claimed_at !== null);
+    return memberships.get(id)?.active && mark
+      && (mark.notice_grace_ends_at !== null || mark.purge_claimed_at !== null || mark.purge_started_at !== null);
   });
+  // A member again: notices and any cleanup stop, a started one included (revision 18).
   for (const part of chunks(activeWithMarks, 50)) {
     await db.prepare(
-      `UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL, purge_claimed_at = NULL, updated_at = ?
-        WHERE purge_started_at IS NULL AND account_id IN (${part.map(() => "?").join(", ")})`,
+      `UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL,
+              purge_aborted_at = CASE WHEN purge_started_at IS NOT NULL THEN ?1 ELSE purge_aborted_at END,
+              purge_claimed_at = NULL, purge_started_at = NULL, updated_at = ?1
+        WHERE account_id IN (${part.map(() => "?").join(", ")})`,
     ).bind(now, ...part).run();
+    for (const id of part) {
+      const mark = marks.get(id);
+      if (mark) { mark.purge_claimed_at = null; mark.purge_started_at = null; }
+    }
   }
 
   let last = cursor;
@@ -828,7 +845,7 @@ export async function runCloudMaintenance(
     result.checked += 1;
     try {
       const snapshot = memberships.get(accountId) ?? null;
-      // A purge that already started deleting objects is finished whatever the membership is now.
+      // A started purge goes on only after the same fresh check as a new one (purgeClaimed).
       if (marks.get(accountId)?.purge_started_at != null) {
         if (bucket && await purgeLapsedAccount(db, bucket, accountId, now, membershipMany)) result.purged += 1;
         continue;
@@ -945,12 +962,15 @@ async function reclaimPendingUploads(db: D1Database, bucket: R2Bucket, now: numb
 }
 
 /**
- * Claim, check again, mark the start, delete within the claim. Renewal paths
- * clear purge_claimed_at only while purge_started_at is NULL, so once the
- * start is written (under the claim, right before the first R2 delete) the
- * purge always runs to the end: R2 objects, then the rows of every item in
- * scope and every share of the account, in one batch. A failure after the
- * start releases the claim but keeps the start; the next run resumes it.
+ * Claim, check again, mark the start, delete within the claim (revision 18:
+ * deleting can stop at any batch). Every run, new or resumed, checks the
+ * membership fresh (cloud_retain_until included) and stops if the cloud is
+ * still kept. Before each R2 batch it reads the marks and cloud_retain_until
+ * again: a membership write clears the marks in its own batch, and then no
+ * further object is deleted. Each batch's item rows go right after its
+ * objects, so a run that stops leaves no row without its file, and the next
+ * run carries on past it. When everything in scope is gone, one batch drops
+ * the shares and the marks.
  */
 async function purgeLapsedAccount(
   db: D1Database,
@@ -986,14 +1006,18 @@ async function purgeClaimed(
   membershipMany: MembershipBatchLookup,
   release: () => Promise<D1Result>,
 ): Promise<boolean> {
+  const fresh = cloudAccessFrom((await membershipMany(db, [accountId])).get(accountId) ?? null, now);
+  if (fresh.state !== "none") {
+    // Still kept (cloud_retain_until or membership): a started purge is aborted, not resumed.
+    await abortPurgeStatement(db, accountId, now).run();
+    if (startedAt !== null) {
+      console.error(JSON.stringify({ kind: "cloud_purge_aborted", account_id: accountId, started_at: startedAt, reason: "retained" }));
+    }
+    return false;
+  }
   let scopeAt = startedAt;
   if (scopeAt === null) {
-    const fresh = cloudAccessFrom((await membershipMany(db, [accountId])).get(accountId) ?? null, now);
-    if (fresh.state !== "none") {
-      await release();
-      return false;
-    }
-    // The point of no return. Written only while this run still holds the claim (a renewal clears it before this).
+    // Written only while this run still holds the claim (a membership write clears it).
     const started = await db.prepare(
       "UPDATE cloud_accounts SET purge_started_at = ?2 WHERE account_id = ?1 AND purge_claimed_at = ?2 AND purge_started_at IS NULL",
     ).bind(accountId, now).run();
@@ -1005,21 +1029,57 @@ async function purgeClaimed(
     `SELECT id AS item_id, NULL AS object_key FROM cloud_items WHERE account_id = ?1 AND created_at <= ?2
      UNION ALL SELECT item_id, object_key FROM pending_uploads WHERE account_id = ?1 AND created_at <= ?2`,
   ).bind(accountId, scopeAt).all<{ item_id: string; object_key: string | null }>();
-  const keys = scope.results.flatMap((row) => row.object_key
-    ? [row.object_key]
-    : [objectKey(accountId, row.item_id, "original"), objectKey(accountId, row.item_id, "thumb")]);
-  await deleteObjects(bucket, keys);
+  const items = scope.results.filter((row) => !row.object_key).map((row) => row.item_id);
   // pending_uploads rows stay: the reclaim drops each once its object is confirmed gone.
-  const guard = "EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ?1 AND purge_claimed_at = ?2)";
+  const pendingKeys = scope.results.flatMap((row) => (row.object_key ? [row.object_key] : []));
+  const batches: Array<{ itemIds: string[]; keys: string[] }> = chunks(items, PURGE_BATCH_ITEMS).map((itemIds) => ({
+    itemIds,
+    keys: itemIds.flatMap((id) => [objectKey(accountId, id, "original"), objectKey(accountId, id, "thumb")]),
+  }));
+  for (const keys of chunks(pendingKeys, PURGE_BATCH_ITEMS * 2)) batches.push({ itemIds: [], keys });
+  const deleted: string[] = [];
+  const stop = (reason: string) => {
+    console.error(JSON.stringify({ kind: "cloud_purge_aborted", account_id: accountId, started_at: scopeAt, reason, deleted_item_ids: deleted }));
+  };
+  for (const [index, batch] of batches.entries()) {
+    if (index >= PURGE_BATCHES_PER_RUN) {
+      // Rows of every finished batch are gone; the next run resumes after the same fresh check.
+      await release();
+      return false;
+    }
+    // The last gate before R2: the marks are still this run's and the retention is over.
+    const gate = await db.prepare(
+      `SELECT c.purge_claimed_at, c.purge_started_at, a.cloud_retain_until
+         FROM cloud_accounts c LEFT JOIN accounts a ON a.id = c.account_id WHERE c.account_id = ?`,
+    ).bind(accountId).first<{ purge_claimed_at: number | null; purge_started_at: number | null; cloud_retain_until: number | null }>();
+    if (!gate || gate.purge_claimed_at !== now || gate.purge_started_at !== scopeAt) { stop("marks_cleared"); return false; }
+    if (gate.cloud_retain_until !== null && gate.cloud_retain_until + CLOUD_GRACE_SECONDS > now) {
+      await abortPurgeStatement(db, accountId, now).run();
+      stop("retained");
+      return false;
+    }
+    await deleteObjects(bucket, batch.keys);
+    deleted.push(...batch.itemIds);
+    if (batch.itemIds.length === 0) continue;
+    // These objects are gone, so their rows go too, even if a membership write
+    // stopped the purge meanwhile: no row is left pointing at a missing file.
+    const ids = batch.itemIds.map((_, i) => `?${i + 2}`).join(", ");
+    await db.batch([
+      db.prepare(`DELETE FROM share_items WHERE item_id IN (${ids}) AND item_id IN (SELECT id FROM cloud_items WHERE account_id = ?1)`)
+        .bind(accountId, ...batch.itemIds),
+      db.prepare(`DELETE FROM cloud_items WHERE account_id = ?1 AND id IN (${ids})`).bind(accountId, ...batch.itemIds),
+    ]);
+  }
+  const finalGuard = "EXISTS (SELECT 1 FROM cloud_accounts WHERE account_id = ?1 AND purge_claimed_at = ?2)";
   const statements = [
-    db.prepare(`DELETE FROM share_items WHERE package_id IN (SELECT id FROM share_packages WHERE account_id = ?1) AND ${guard}`)
+    db.prepare(`DELETE FROM share_items WHERE package_id IN (SELECT id FROM share_packages WHERE account_id = ?1) AND ${finalGuard}`)
       .bind(accountId, now),
-    db.prepare(`DELETE FROM share_items WHERE item_id IN (SELECT id FROM cloud_items WHERE account_id = ?1 AND created_at <= ?3) AND ${guard}`)
+    db.prepare(`DELETE FROM share_items WHERE item_id IN (SELECT id FROM cloud_items WHERE account_id = ?1 AND created_at <= ?3) AND ${finalGuard}`)
       .bind(accountId, now, scopeAt),
-    db.prepare(`DELETE FROM share_locks WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?1) AND ${guard}`)
+    db.prepare(`DELETE FROM share_locks WHERE slug IN (SELECT slug FROM share_packages WHERE account_id = ?1) AND ${finalGuard}`)
       .bind(accountId, now),
-    db.prepare(`DELETE FROM share_packages WHERE account_id = ?1 AND ${guard}`).bind(accountId, now),
-    db.prepare(`DELETE FROM cloud_items WHERE account_id = ?1 AND created_at <= ?3 AND ${guard}`).bind(accountId, now, scopeAt),
+    db.prepare(`DELETE FROM share_packages WHERE account_id = ?1 AND ${finalGuard}`).bind(accountId, now),
+    db.prepare(`DELETE FROM cloud_items WHERE account_id = ?1 AND created_at <= ?3 AND ${finalGuard}`).bind(accountId, now, scopeAt),
     db.prepare(`UPDATE cloud_accounts SET notice_grace_ends_at = NULL, notice_7d_at = NULL, notice_1d_at = NULL,
             purge_claimed_at = NULL, purge_started_at = NULL, updated_at = ?2
       WHERE account_id = ?1 AND purge_claimed_at = ?2`).bind(accountId, now),
