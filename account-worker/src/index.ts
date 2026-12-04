@@ -797,15 +797,14 @@ async function applyPaddleMembership(
   const account = owner.kind === "account" ? owner.account : null;
   if (!account) {
     // A subscription of this product (its price matched) that no account has
-    // and no account could take: no subscription row, no named account, and no
-    // account under its email at all. It is tombstoned unconfirmed first, so a
-    // failed cancel (503) is retried by Paddle and by the cron. Without an
-    // email (customer lookup failed) nothing is known yet: 503, no cancel.
-    // A customer id already bound to an existing account is stronger than the
-    // email (Paddle lets a customer change it): never canceled as an orphan.
+    // and no account could take: no subscription row, no named account, no
+    // account under its email and no account bound to its customer id. That
+    // is only a guess that it is an orphan, so it is never canceled: it is
+    // recorded for a person to check (refund or bind) and answers 200.
+    // Without an email (customer lookup failed) nothing is known yet: 503.
     if (!existingSubscription && !claimed && email && !(await accountEmailTaken(env.DB, email))
         && !(customerId && (await customerAccountIds(env.DB, customerId)).length > 0)) {
-      return cancelOrphanSubscription(env, services, eventID, eventType, data, subscriptionId, "", now, email);
+      return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "no_account");
     }
     await logWebhook(env.DB, eventID, "account_not_found", JSON.stringify({ eventType, email, subscriptionId }), now);
     return false;
@@ -821,13 +820,20 @@ async function applyPaddleMembership(
     return false;
   }
   // A customer id is recorded on this account (account row or subscription
-  // row) only when no other existing account owns it.
-  // A subscription row keeps a customer id it already has (never cleared to
-  // NULL, never replaced); a new one is written only when no other account owns it.
+  // row) only when no other existing account owns it. A subscription row takes
+  // a new non-empty customer id no other account owns (Paddle can move a
+  // subscription to another customer); a missing or contested one keeps the old.
   const customerOwners = customerId ? await customerAccountIds(env.DB, customerId) : [];
   const customerFree = !!customerId && customerOwners.every((id) => id === account.id);
   const recordedCustomer = customerFree ? customerId : null;
   if (await accountDeleting(env.DB, account.id)) {
+    // Canceled only when the subscription itself is proven to be this
+    // account's: its subscription row, a redeemed ticket, or a checkout naming
+    // it. Tied by customer id or email alone, it is recorded for a person.
+    const proven = owner.kind === "account" && (owner.via === "subscription" || owner.via === "ticket" || claimed === account.id);
+    if (!proven) {
+      return recordUnattributed(env.DB, eventID, eventType, data, subscriptionId, customerId, email, priceId, now, "deleting_account_guess");
+    }
     return cancelForDeletingAccount(env, services, eventID, eventType, data, account, subscriptionId, priceId, recordedCustomer,
                                     endsAt, endSeconds, occurred, now);
   }
@@ -866,7 +872,7 @@ async function applyPaddleMembership(
      VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        account_id = excluded.account_id,
-       paddle_customer_id = COALESCE(subscriptions.paddle_customer_id, excluded.paddle_customer_id),
+       paddle_customer_id = COALESCE(?, subscriptions.paddle_customer_id),
        price_id = excluded.price_id,
        ${statusUpdate},
        current_period_ends_at = excluded.current_period_ends_at,
@@ -876,7 +882,8 @@ async function applyPaddleMembership(
      WHERE excluded.occurred_at > subscriptions.occurred_at
         OR (excluded.occurred_at = subscriptions.occurred_at
             AND excluded.event_id > COALESCE(subscriptions.event_id, ''))`,
-  ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID).run();
+  ).bind(subscriptionId, account.id, customer, priceId, status, endsAt, occurred, now, eventID, recordedCustomer).run();
+  await clearUnattributed(env.DB, subscriptionId);
   await env.DB.prepare(
     `INSERT INTO entitlements (
        account_id, platform, environment, source, plan, member_until, will_renew,
@@ -933,11 +940,12 @@ async function cancelForDeletingAccount(
      VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        account_id = excluded.account_id,
-       paddle_customer_id = COALESCE(subscriptions.paddle_customer_id, excluded.paddle_customer_id),
+       paddle_customer_id = COALESCE(?, subscriptions.paddle_customer_id),
        current_period_ends_at = excluded.current_period_ends_at,
        updated_at = excluded.updated_at`,
   ).bind(subscriptionId, account.id, customerId ?? (eventCustomerMissing(data) ? account.paddle_customer_id : null),
-    priceId, status, endsAt, occurred, now, eventID).run();
+    priceId, status, endsAt, occurred, now, eventID, customerId).run();
+  await clearUnattributed(env.DB, subscriptionId);
   // Only Paddle's cancel answer (or its live read) confirms; the event's own
   // scheduled_change may be older than a later undo.
   try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
@@ -1016,7 +1024,7 @@ function eventCustomerMissing(data: Record<string, unknown>): boolean {
 }
 
 type PaddleOwner =
-  | { kind: "account"; account: AccountRow }
+  | { kind: "account"; account: AccountRow; via: "subscription" | "ticket" | "customer" | "email" }
   | { kind: "conflict"; reason: string }
   | { kind: "none" };
 
@@ -1038,18 +1046,18 @@ async function paddleAccountOwner(
 ): Promise<PaddleOwner> {
   if (subscriptionAccountID) {
     const bySubscription = await accountById(db, subscriptionAccountID);
-    if (bySubscription) return { kind: "account", account: bySubscription };
+    if (bySubscription) return { kind: "account", account: bySubscription, via: "subscription" };
   }
   if (verifiedCustomAccountID) {
     const byTicket = await accountById(db, verifiedCustomAccountID);
-    if (byTicket) return { kind: "account", account: byTicket };
+    if (byTicket) return { kind: "account", account: byTicket, via: "ticket" };
   }
   if (customerId) {
     const ids = await customerAccountIds(db, customerId);
     if (ids.length > 1) return { kind: "conflict", reason: "customer_bound_to_several_accounts" };
     if (ids.length === 1) {
       const byCustomer = await accountById(db, ids[0]);
-      if (byCustomer) return { kind: "account", account: byCustomer };
+      if (byCustomer) return { kind: "account", account: byCustomer, via: "customer" };
     }
   }
   if (!email) return { kind: "none" };
@@ -1063,7 +1071,47 @@ async function paddleAccountOwner(
      LIMIT 1`,
   ).bind(byEmail.id, customerId).first();
   if (otherCustomer) return { kind: "conflict", reason: "email_account_bound_to_other_customer" };
-  return { kind: "account", account: byEmail };
+  return { kind: "account", account: byEmail, via: "email" };
+}
+
+/**
+ * A Paddle subscription of this product that only a customer id or email guess
+ * ties to no account (or to an account in deleting). It is never canceled
+ * automatically: the row waits for a person, the event answers 200 so Paddle
+ * stops resending, and the log line carries no personal data.
+ */
+async function recordUnattributed(
+  db: D1Database,
+  eventID: string,
+  eventType: string,
+  data: Record<string, unknown>,
+  subscriptionId: string,
+  customerId: string | null,
+  email: string | null,
+  priceId: string | null,
+  now: number,
+  reason: string,
+): Promise<boolean> {
+  const status = stringValue(data.status) || null;
+  await db.prepare(
+    `INSERT INTO paddle_unattributed
+       (subscription_id, customer_id, email, price_id, status, first_seen_at, last_seen_at, event_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(subscription_id) DO UPDATE SET
+       customer_id = COALESCE(excluded.customer_id, paddle_unattributed.customer_id),
+       email = COALESCE(excluded.email, paddle_unattributed.email),
+       price_id = COALESCE(excluded.price_id, paddle_unattributed.price_id),
+       status = COALESCE(excluded.status, paddle_unattributed.status),
+       last_seen_at = excluded.last_seen_at,
+       event_id = excluded.event_id`,
+  ).bind(subscriptionId, customerId, email, priceId, status, now, now, eventID).run();
+  await logWebhook(db, eventID, "paddle_unattributed", JSON.stringify({ eventType, subscriptionId, reason }), now);
+  return true;
+}
+
+/** The subscription now has an account (or a proven deleted one): no longer waiting for a person. */
+async function clearUnattributed(db: D1Database, subscriptionId: string): Promise<void> {
+  await db.prepare("DELETE FROM paddle_unattributed WHERE subscription_id = ?").bind(subscriptionId).run();
 }
 
 async function accountEmailTaken(db: D1Database, email: string): Promise<boolean> {
@@ -1073,8 +1121,8 @@ async function accountEmailTaken(db: D1Database, email: string): Promise<boolean
 /**
  * A Paddle event for a subscription no existing account can take: its account
  * was deleted (unconfirmed tombstone, a checkout naming an account that is
- * gone, or a confirmed tombstone whose cancel Paddle undid), or this product's
- * subscription has no account under its email. Paddle is asked to cancel; only
+ * gone, or a confirmed tombstone whose cancel Paddle undid). Guesses from a
+ * customer id or email never land here (recordUnattributed). Paddle is asked to cancel; only
  * its answer writes cancel_confirmed_at. A failed cancel answers 503 so Paddle
  * retries; an unconfirmed tombstone is also retried by the cron.
  */
@@ -1087,13 +1135,12 @@ async function cancelOrphanSubscription(
   subscriptionId: string,
   accountId: string,
   now: number,
-  email: string | null = null,
 ): Promise<boolean> {
   // Queued for the cron before Paddle is asked, so a failed cancel (503) is
   // retried even after Paddle stops resending. Only a real subscription id is
   // queued (a transaction event without one carries the transaction id).
   if (realSubscriptionId(eventType, data) === subscriptionId) {
-    await writePaddleTombstones(env.DB, accountId, email, [subscriptionId], now, false);
+    await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, false);
   }
   try { await paddleClientFor(env, services).cancelSubscription(subscriptionId); } catch (error) {
     await logWebhook(env.DB, eventID, "orphan_subscription_cancel_failed", JSON.stringify({ eventType, subscriptionId, error: String(error) }), now);
@@ -1102,6 +1149,7 @@ async function cancelOrphanSubscription(
   if (realSubscriptionId(eventType, data) === subscriptionId) {
     await writePaddleTombstones(env.DB, accountId, null, [subscriptionId], now, true);
   }
+  await clearUnattributed(env.DB, subscriptionId);
   await logWebhook(env.DB, eventID, "orphan_subscription_canceled", JSON.stringify({ eventType, subscriptionId }), now);
   return true;
 }

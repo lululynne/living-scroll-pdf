@@ -116,3 +116,20 @@ CREATE TABLE IF NOT EXISTS share_locks (
 -- tombstone a subscription without canceling it (a local period already over),
 -- so the cron asks Paddle to cancel each one and confirms only on success.
 ALTER TABLE deleted_paddle_subscriptions ADD COLUMN cancel_confirmed_at INTEGER;
+
+-- Paddle subscriptions of this product that no account could be tied to by
+-- hard evidence (subscription row, tombstone, checkout naming a deleted
+-- account) and that only customer id or email guesses would call orphans.
+-- They are never canceled automatically: the webhook answers 200 and a person
+-- checks each row, then refunds or binds it. A later event for the same
+-- subscription that resolves to an account removes the row.
+CREATE TABLE IF NOT EXISTS paddle_unattributed (
+  subscription_id TEXT PRIMARY KEY,
+  customer_id TEXT,
+  email TEXT,
+  price_id TEXT,
+  status TEXT,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  event_id TEXT NOT NULL
+);
