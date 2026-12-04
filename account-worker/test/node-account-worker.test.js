@@ -370,7 +370,7 @@ describe("account, auth, quota, billing, and deletion", () => {
     expect((await body(await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket }) }))).price_id).toBe("pri_test_monthly");
     expect((await call("/billing/checkout/redeem", { method: "POST", body: JSON.stringify({ ticket: checkout.ticket }) })).status).toBe(410);
     const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'checkout@example.com'").first();
-    env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?)").bind("sub_delete", account.id, "ctm_delete", "pri_test_monthly", new Date((now + 86400) * 1000).toISOString(), now, now).run();
+    env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at, attribution) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?, 'hard')").bind("sub_delete", account.id, "ctm_delete", "pri_test_monthly", new Date((now + 86400) * 1000).toISOString(), now, now).run();
     env.DB.prepare("INSERT INTO usage_daily (account_id, server_day, used) VALUES (?, ?, 1)").bind(account.id, "2026-11-25").run();
     env.DB.prepare("INSERT INTO usage_events (account_id, capture_id, server_day, marker, recorded_at) VALUES (?, ?, ?, ?, ?)").bind(account.id, "delete-capture", "2026-11-25", "marker", now).run();
     env.DB.prepare("INSERT INTO reconcile_events (account_id, capture_id, captured_at, received_at) VALUES (?, ?, ?, ?)").bind(account.id, "delete-offline", "2026-11-25T00:00:00Z", now).run();
@@ -431,7 +431,7 @@ describe("grok review regressions", () => {
     const token = await login("deleted@example.com");
     const account = env.DB.prepare("SELECT id FROM accounts WHERE email = 'deleted@example.com'").first();
     await call("/auth/request-code", { method: "POST", body: JSON.stringify({ email: "deleted@example.com" }) });
-    env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?)")
+    env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at, attribution) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?, 'hard')")
       .bind("sub_deleted", account.id, "ctm_deleted", "pri_test_monthly", new Date((now + 86400) * 1000).toISOString(), now, now).run();
     expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM auth_codes WHERE email = 'deleted@example.com'").first().count).toBe(0);

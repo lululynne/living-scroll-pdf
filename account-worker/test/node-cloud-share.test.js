@@ -967,8 +967,8 @@ function cloudRow(accountId) {
 
 function activePaddleSubscription(accountId, id = `sub_${accountId.slice(0, 8)}`) {
   env.DB.prepare(
-    `INSERT INTO subscriptions (id, account_id, source, status, current_period_ends_at, occurred_at, updated_at)
-     VALUES (?, ?, 'paddle', 'active', ?, ?, ?)`,
+    `INSERT INTO subscriptions (id, account_id, source, status, current_period_ends_at, occurred_at, updated_at, attribution)
+     VALUES (?, ?, 'paddle', 'active', ?, ?, ?, 'hard')`,
   ).bind(id, accountId, new Date((now + 30 * DAY) * 1000).toISOString(), now, now).run();
   return id;
 }
@@ -3111,5 +3111,223 @@ describe("revision 12: deletion cancels only subscriptions with hard attribution
     now += 1;
     expect((await paddleSubscriptionCreated("r12-hard@example.com", "sub_r12_email", "evt_r12_email2", {}, { account_id: a.accountId })).status).toBe(200);
     expect(attribution("sub_r12_email")).toBe("hard");
+  });
+});
+
+describe("revision 13: subscription ownership does not depend on event order", () => {
+  const row = (id) => env.DB.prepare("SELECT account_id, attribution FROM subscriptions WHERE id = ?").bind(id).first();
+  const reasonOf = (id) => env.DB.prepare("SELECT reason FROM paddle_unattributed WHERE subscription_id = ?").bind(id).first()?.reason;
+
+  function payment({ id, subscription, customer, email, claim, update = false, yearly = false, offset = 0 }) {
+    return JSON.stringify({
+      event_id: id,
+      event_type: update ? "subscription.updated" : "subscription.created",
+      occurred_at: new Date((now + offset) * 1000).toISOString(),
+      data: {
+        id: subscription, status: "active", customer_id: customer, customer: { email },
+        items: [{ price: { id: yearly ? "pri_test_yearly" : "pri_test_monthly" } }],
+        current_billing_period: { ends_at: new Date((now + (yearly ? 365 : 30) * DAY) * 1000).toISOString() },
+        ...(claim ? { custom_data: { account_id: claim } } : {}),
+      },
+    });
+  }
+
+  /** Holds the first subscription write for `subscriptionId` with `attribution`, before or after it runs. */
+  function suspendedEnv(subscriptionId, attribution, side) {
+    let reached;
+    let release;
+    let fired = false;
+    const suspended = new Promise((resolve) => { reached = resolve; });
+    const continued = new Promise((resolve) => { release = resolve; });
+    const inner = env.DB;
+    const matches = (sql, values) => !fired && sql.includes("INSERT INTO subscriptions")
+      && values[0] === subscriptionId && values.at(-1) === attribution;
+    const wrap = (statement, sql, values = []) => ({
+      inner: statement,
+      bind: (...bound) => wrap(statement.bind(...bound), sql, bound),
+      async run() {
+        if (!matches(sql, values)) return statement.run();
+        fired = true;
+        const out = side === "after" ? statement.run() : null;
+        reached();
+        await continued;
+        return out ?? statement.run();
+      },
+      first: (...args) => statement.first(...args),
+      all: () => statement.all(),
+    });
+    return {
+      suspended,
+      release,
+      env: { ...env, DB: { prepare: (sql) => wrap(inner.prepare(sql), sql), batch: (statements) => inner.batch(statements.map((s) => s.inner)), exec: (sql) => inner.exec(sql) } },
+    };
+  }
+
+  async function paused(hold, response) {
+    await Promise.race([
+      hold.suspended,
+      response.then(async (result) => { throw new Error(`callback ended without pause ${result.status} ${await result.text()}`); }),
+    ]);
+  }
+
+  it("a later inferred event read before the hard write does not move the hard owner (codex review 10, case 1)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = { ...(await login("r13-a@example.com")), email: "r13-a@example.com" };
+    const b = { ...(await login("r13-b@example.com")), email: "r13-b@example.com" };
+    await redeemedCheckout(b.token);
+    expect((await sendPaddle(payment({ id: "evt_r13_prior", subscription: "sub_r13_b", customer: "ctm_r13_shared", email: b.email, claim: b.accountId, offset: 1 }))).status).toBe(200);
+    await redeemedCheckout(a.token);
+    const hold = suspendedEnv("sub_r13_a", "inferred", "before");
+    const later = sendPaddle(payment({ id: "evt_r13_updated", subscription: "sub_r13_a", customer: "ctm_r13_shared", email: b.email,
+                                       claim: a.accountId, offset: 3, update: true, yearly: true }), {}, hold.env);
+    await paused(hold, later);
+    expect((await sendPaddle(payment({ id: "evt_r13_created", subscription: "sub_r13_a", customer: "ctm_r13_shared", email: b.email,
+                                       claim: a.accountId, offset: 2 }))).status).toBe(200);
+    expect(row("sub_r13_a")).toEqual({ account_id: a.accountId, attribution: "hard" });
+    hold.release();
+    // The owner changed under it: retried, and the retry resolves A from the row.
+    expect((await later).status).toBe(503);
+    expect(row("sub_r13_a")).toEqual({ account_id: a.accountId, attribution: "hard" });
+    expect((await sendPaddle(payment({ id: "evt_r13_updated", subscription: "sub_r13_a", customer: "ctm_r13_shared", email: b.email,
+                                       claim: a.accountId, offset: 3, update: true, yearly: true }))).status).toBe(200);
+    expect(row("sub_r13_a")).toEqual({ account_id: a.accountId, attribution: "hard" });
+    const client = trackingPaddle();
+    expect((await call("/account", { method: "DELETE" }, b.token, { paddleClient: client })).status).toBe(200);
+    expect(client.canceled).toEqual(["sub_r13_b"]);
+    expect(row("sub_r13_a")).toEqual({ account_id: a.accountId, attribution: "hard" });
+  });
+
+  it("an older ticket-verified event that loses the race to a newer inferred one still makes the row hard (codex review 10, case 2)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const user = { ...(await login("r13-missed@example.com")), email: "r13-missed@example.com" };
+    await redeemedCheckout(user.token);
+    const hold = suspendedEnv("sub_r13_missed", "hard", "before");
+    const older = sendPaddle(payment({ id: "evt_r13_m1", subscription: "sub_r13_missed", customer: "ctm_r13_m", email: user.email,
+                                       claim: user.accountId, offset: 1 }), {}, hold.env);
+    await paused(hold, older);
+    expect((await sendPaddle(payment({ id: "evt_r13_m2", subscription: "sub_r13_missed", customer: "ctm_r13_m", email: user.email,
+                                       claim: user.accountId, offset: 2, update: true, yearly: true }))).status).toBe(200);
+    expect(row("sub_r13_missed").attribution).toBe("inferred");
+    hold.release();
+    expect((await older).status).toBe(200);
+    expect(row("sub_r13_missed")).toEqual({ account_id: user.accountId, attribution: "hard" });
+    // The newer event's state stays.
+    expect(env.DB.prepare("SELECT price_id, event_id FROM subscriptions WHERE id = 'sub_r13_missed'").first())
+      .toEqual({ price_id: "pri_test_yearly", event_id: "evt_r13_m2" });
+    const client = trackingPaddle();
+    expect((await call("/account", { method: "DELETE" }, user.token, { paddleClient: client })).status).toBe(200);
+    expect(client.canceled).toEqual(["sub_r13_missed"]);
+    expect(unattributed("sub_r13_missed")).toBeNull();
+  });
+
+  it("an older hard event arriving after a newer inferred one upgrades the row (no race)", async () => {
+    const user = { ...(await login("r13-late@example.com")), email: "r13-late@example.com" };
+    await redeemedCheckout(user.token);
+    expect((await sendPaddle(payment({ id: "evt_r13_l2", subscription: "sub_r13_late", customer: "ctm_r13_late", email: user.email,
+                                       offset: 5, update: true }))).status).toBe(200);
+    expect(row("sub_r13_late").attribution).toBe("inferred");
+    expect((await sendPaddle(payment({ id: "evt_r13_l1", subscription: "sub_r13_late", customer: "ctm_r13_late", email: user.email,
+                                       claim: user.accountId, offset: 1 }))).status).toBe(200);
+    expect(row("sub_r13_late")).toEqual({ account_id: user.accountId, attribution: "hard" });
+    expect(env.DB.prepare("SELECT event_id FROM subscriptions WHERE id = 'sub_r13_late'").first().event_id).toBe("evt_r13_l2");
+  });
+
+  it("two hard proofs for different accounts: the recorded owner stays, the event waits for a person with an error log", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const a = { ...(await login("r13-ha@example.com")), email: "r13-ha@example.com" };
+    const b = { ...(await login("r13-hb@example.com")), email: "r13-hb@example.com" };
+    await redeemedCheckout(a.token);
+    await redeemedCheckout(b.token);
+    expect((await sendPaddle(payment({ id: "evt_r13_h1", subscription: "sub_r13_hard", customer: "ctm_r13_hard", email: a.email, claim: a.accountId }))).status).toBe(200);
+    expect(row("sub_r13_hard")).toEqual({ account_id: a.accountId, attribution: "hard" });
+    expect((await sendPaddle(payment({ id: "evt_r13_h2", subscription: "sub_r13_hard", customer: "ctm_r13_hard", email: b.email,
+                                       claim: b.accountId, offset: 1, update: true }))).status).toBe(200);
+    expect(row("sub_r13_hard")).toEqual({ account_id: a.accountId, attribution: "hard" });
+    expect(reasonOf("sub_r13_hard")).toBe("hard_conflict");
+    expect(error.mock.calls.some((c) => String(c[0]).includes("paddle_hard_conflict"))).toBe(true);
+    expect(env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(b.accountId).first().plan).toBe("free");
+  });
+
+  it("two hard proofs racing: the second hard write keeps the first owner and records hard_conflict", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const a = { ...(await login("r13-ra@example.com")), email: "r13-ra@example.com" };
+    const b = { ...(await login("r13-rb@example.com")), email: "r13-rb@example.com" };
+    await redeemedCheckout(a.token);
+    await redeemedCheckout(b.token);
+    const hold = suspendedEnv("sub_r13_race", "hard", "before");
+    const second = sendPaddle(payment({ id: "evt_r13_r2", subscription: "sub_r13_race", customer: "ctm_r13_race", email: b.email,
+                                        claim: b.accountId, offset: 2 }), {}, hold.env);
+    await paused(hold, second);
+    expect((await sendPaddle(payment({ id: "evt_r13_r1", subscription: "sub_r13_race", customer: "ctm_r13_race", email: a.email,
+                                       claim: a.accountId, offset: 1 }))).status).toBe(200);
+    hold.release();
+    expect((await second).status).toBe(200);
+    expect(row("sub_r13_race")).toEqual({ account_id: a.accountId, attribution: "hard" });
+    expect(reasonOf("sub_r13_race")).toBe("hard_conflict");
+    expect(env.DB.prepare("SELECT plan FROM accounts WHERE id = ?").bind(b.accountId).first().plan).toBe("free");
+  });
+
+  it("the account is deleted after the subscription write: 200, the deletion's paddle_unattributed entry stays (codex review 10, case 3)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const user = { ...(await login("r13-queue@example.com")), email: "r13-queue@example.com" };
+    const hold = suspendedEnv("sub_r13_queue", "inferred", "after");
+    const pending = sendPaddle(payment({ id: "evt_r13_queue", subscription: "sub_r13_queue", customer: "ctm_r13_queue", email: user.email, offset: 1 }),
+                               {}, hold.env);
+    await paused(hold, pending);
+    expect((await call("/account", { method: "DELETE" }, user.token, { paddleClient: trackingPaddle() })).status).toBe(200);
+    expect(reasonOf("sub_r13_queue")).toBe("account_deleted");
+    hold.release();
+    expect((await pending).status).toBe(200);
+    expect(unattributed("sub_r13_queue")).not.toBeNull();
+    expect(reasonOf("sub_r13_queue")).toBe("account_deleted");
+    expect((await sendPaddle(payment({ id: "evt_r13_queue", subscription: "sub_r13_queue", customer: "ctm_r13_queue", email: user.email, offset: 1 }))).status).toBe(200);
+    expect(unattributed("sub_r13_queue")).not.toBeNull();
+  });
+
+  it("the account is deleted before the subscription write: no foreign key error, 200, waits as account_missing (codex review 10, case 4)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const user = { ...(await login("r13-fk@example.com")), email: "r13-fk@example.com" };
+    for (const attribution of ["inferred", "hard"]) {
+      if (attribution === "hard") {
+        const other = { ...(await login("r13-fk2@example.com")), email: "r13-fk2@example.com" };
+        await redeemedCheckout(other.token);
+        Object.assign(user, other);
+      }
+      const id = `sub_r13_fk_${attribution}`;
+      const hold = suspendedEnv(id, attribution, "before");
+      const pending = sendPaddle(payment({ id: `evt_${id}`, subscription: id, customer: `ctm_${id}`, email: user.email,
+                                           claim: attribution === "hard" ? user.accountId : undefined }), {}, hold.env);
+      await paused(hold, pending);
+      expect((await call("/account", { method: "DELETE" }, user.token, { paddleClient: trackingPaddle() })).status).toBe(200);
+      hold.release();
+      expect((await pending).status).toBe(200);
+      expect(row(id)).toBeNull();
+      expect(reasonOf(id)).toBe("account_missing");
+    }
+  });
+
+  it("migration 0006: old Paddle rows become inferred unless a redeemed ticket of the same account and price backs them (codex review 10, case 5)", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(migrations.slice(0, -1).join("\n"));
+    const insertAccount = db.prepare("INSERT INTO accounts (id, email, paddle_customer_id, created_at, updated_at) VALUES (?, ?, ?, 1, 1)");
+    insertAccount.run("acc_proof", "proof@example.com", "ctm_proof");
+    insertAccount.run("acc_none", "none@example.com", null);
+    insertAccount.run("acc_other", "other@example.com", "ctm_mine");
+    db.prepare(`INSERT INTO checkout_tickets (ticket_hash, account_id, price_id, plan, custom_data, expires_at, created_at, used_at, redeemed_source)
+                VALUES (?, ?, 'pri_year', 'yearly', '{}', 9, 1, 2, 'web')`).run("t1", "acc_proof");
+    db.prepare(`INSERT INTO checkout_tickets (ticket_hash, account_id, price_id, plan, custom_data, expires_at, created_at, used_at, redeemed_source)
+                VALUES (?, ?, 'pri_year', 'yearly', '{}', 9, 1, 2, 'web')`).run("t2", "acc_other");
+    const insertSub = db.prepare(`INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, occurred_at, updated_at)
+                                  VALUES (?, ?, 'paddle', ?, 'pri_year', 'active', 1, 1)`);
+    insertSub.run("sub_proof", "acc_proof", "ctm_proof");
+    insertSub.run("sub_legacy", "acc_none", "ctm_before");
+    insertSub.run("sub_contradicted", "acc_other", "ctm_someone_else");
+    db.exec(migrations.at(-1));
+    const attr = (id) => db.prepare("SELECT attribution FROM subscriptions WHERE id = ?").get(id).attribution;
+    expect(attr("sub_proof")).toBe("hard");
+    expect(attr("sub_legacy")).toBe("inferred");
+    expect(attr("sub_contradicted")).toBe("inferred");
   });
 });

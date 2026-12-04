@@ -320,7 +320,7 @@ describe("checkout and account deletion", () => {
     const token = await login("delete@example.com");
     const account = await env.DB.prepare("SELECT id FROM accounts WHERE email = 'delete@example.com'").first<{ id: string }>();
     await call("/auth/request-code", { method: "POST", body: JSON.stringify({ email: "delete@example.com" }) });
-    await env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?)")
+    await env.DB.prepare("INSERT INTO subscriptions (id, account_id, source, paddle_customer_id, price_id, status, current_period_ends_at, occurred_at, updated_at, attribution) VALUES (?, ?, 'paddle', ?, ?, 'active', ?, ?, ?, 'hard')")
       .bind("sub_delete", account?.id, "ctm_delete", "pri_test_monthly", new Date((now + 86400) * 1000).toISOString(), now, now).run();
     expect((await call("/account", { method: "DELETE" }, token)).status).toBe(200);
     expect(paddle.canceled).toEqual(["sub_delete"]);
