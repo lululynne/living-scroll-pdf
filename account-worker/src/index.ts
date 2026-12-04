@@ -822,6 +822,8 @@ async function applyPaddleMembership(
   }
   // A customer id is recorded on this account (account row or subscription
   // row) only when no other existing account owns it.
+  // A subscription row keeps a customer id it already has (never cleared to
+  // NULL, never replaced); a new one is written only when no other account owns it.
   const customerOwners = customerId ? await customerAccountIds(env.DB, customerId) : [];
   const customerFree = !!customerId && customerOwners.every((id) => id === account.id);
   const recordedCustomer = customerFree ? customerId : null;
@@ -864,7 +866,7 @@ async function applyPaddleMembership(
      VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        account_id = excluded.account_id,
-       paddle_customer_id = excluded.paddle_customer_id,
+       paddle_customer_id = COALESCE(subscriptions.paddle_customer_id, excluded.paddle_customer_id),
        price_id = excluded.price_id,
        ${statusUpdate},
        current_period_ends_at = excluded.current_period_ends_at,
@@ -931,7 +933,7 @@ async function cancelForDeletingAccount(
      VALUES (?, ?, 'paddle', NULL, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        account_id = excluded.account_id,
-       paddle_customer_id = COALESCE(excluded.paddle_customer_id, subscriptions.paddle_customer_id),
+       paddle_customer_id = COALESCE(subscriptions.paddle_customer_id, excluded.paddle_customer_id),
        current_period_ends_at = excluded.current_period_ends_at,
        updated_at = excluded.updated_at`,
   ).bind(subscriptionId, account.id, customerId ?? (eventCustomerMissing(data) ? account.paddle_customer_id : null),

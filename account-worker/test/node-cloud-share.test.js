@@ -2823,3 +2823,38 @@ describe("revision 8: deleted-account cancels reach the cron; a bound customer i
     expect(tombstone("txn_r9_only")).toBeNull();
   });
 });
+
+describe("revision 10: a renewal keeps the subscription's customer id", () => {
+  it("historical double binding, A renews with the shared customer id: A keeps it, A's yearly without custom_data is 503, deleting B cancels only B's", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await login("r10-a@example.com");
+    expect((await paddleSubscriptionCreated("r10-a@example.com", "sub_r10_a", "evt_r10_a")).status).toBe(200);
+    const b = await login("r10-b@example.com");
+    expect((await paddleSubscriptionCreated("r10-b@example.com", "sub_r10_b", "evt_r10_b")).status).toBe(200);
+    // Historical double binding: the shared id sits on A's subscription row and on B's account.
+    env.DB.prepare("UPDATE accounts SET paddle_customer_id = NULL WHERE id = ?").bind(a.accountId).run();
+    env.DB.prepare("UPDATE accounts SET paddle_customer_id = 'ctm_sub_r10_a' WHERE id = ?").bind(b.accountId).run();
+
+    const renew = paddleEventPayload("evt_r10_renew", "subscription.updated", {
+      id: "sub_r10_a", status: "active", customer_id: "ctm_sub_r10_a", customer: { email: "r10-a@example.com" },
+    });
+    expect((await sendPaddle(renew, { paddleClient: trackingPaddle() })).status).toBe(200);
+    const rowA = env.DB.prepare("SELECT account_id, paddle_customer_id, event_id FROM subscriptions WHERE id = 'sub_r10_a'").first();
+    expect(rowA).toEqual({ account_id: a.accountId, paddle_customer_id: "ctm_sub_r10_a", event_id: "evt_r10_renew" });
+
+    const client = trackingPaddle();
+    const yearly = paddleEventPayload("evt_r10_yearly", "transaction.completed", {
+      id: "txn_r10_yearly", subscription_id: "sub_r10_yearly", status: "completed", customer_id: "ctm_sub_r10_a",
+      customer: { email: "r10-a@example.com" },
+      items: [{ price: { id: "pri_test_yearly" } }],
+      current_billing_period: { ends_at: new Date((now + 365 * DAY) * 1000).toISOString() },
+    });
+    expect((await sendPaddle(yearly, { paddleClient: client })).status).toBe(503);
+    expect(count("subscriptions WHERE id = 'sub_r10_yearly'")).toBe(0);
+    expect(client.canceled).toEqual([]);
+
+    const deleting = trackingPaddle();
+    expect((await call("/account", { method: "DELETE" }, b.token, { paddleClient: deleting })).status).toBe(200);
+    expect(deleting.canceled).toEqual(["sub_r10_b"]);
+  });
+});
