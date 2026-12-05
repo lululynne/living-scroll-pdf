@@ -488,7 +488,7 @@ describe("scheduled rate-limit cleanup", () => {
     ]);
   });
 
-  it("drains a backlog larger than one 1000-row batch in a single daily run", async () => {
+  it("clears a large expired backlog in a single daily run", async () => {
     const window = Number(env.AUTH_REQUEST_WINDOW_SECONDS);
     const expired = Math.floor((now - 86400) / window) - 1;
     const current = Math.floor(now / window);
