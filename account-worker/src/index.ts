@@ -55,6 +55,9 @@ const APPLE_IOS_MEMBER_PRODUCTS = new Set([
 ]);
 const CODE_TTL_SECONDS = 10 * 60;
 const CODE_MAX_ATTEMPTS = 5;
+const RATE_LIMIT_RETENTION_SECONDS = 24 * 60 * 60;
+const RATE_LIMIT_CLEANUP_BATCH_SIZE = 1000;
+const RATE_LIMIT_CLEANUP_MAX_BATCHES = 50;
 const SESSION_TTL_SECONDS = 180 * 24 * 60 * 60;
 const CHECKOUT_TTL_SECONDS = 10 * 60;
 const OFFLINE_GRACE_SECONDS = 7 * 24 * 60 * 60;
@@ -136,9 +139,11 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     return handleRequest(request, env);
   },
-  // Cron Trigger: cloud lapse reminders, stale pending uploads, unfinished account deletions.
+  // Cron Trigger: cloud maintenance and expired auth rate-limit buckets.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runScheduled(env, Math.floor(controller.scheduledTime / 1000)).then(() => undefined));
+    const now = Math.floor(controller.scheduledTime / 1000);
+    ctx.waitUntil(runScheduled(env, now).then(() => undefined));
+    ctx.waitUntil(cleanupExpiredRateLimits(env, now));
   },
 } satisfies ExportedHandler<Env>;
 
@@ -334,6 +339,22 @@ async function overRateLimit(db: D1Database, key: string, now: number, env: Env)
   const row = await db.prepare("SELECT count FROM rate_limits WHERE bucket_key = ? AND bucket = ?")
     .bind(key, bucket).first<{ count: number }>();
   return (row?.count ?? 0) > max;
+}
+
+async function cleanupExpiredRateLimits(env: Env, now: number): Promise<void> {
+  const { window } = rateLimitConfig(env);
+  // The bucket spanning the cutoff can still contain requests less than 24 hours old.
+  const cutoffBucket = Math.floor((now - RATE_LIMIT_RETENTION_SECONDS) / window);
+  // Cron runs once a day, so drain the backlog in bounded batches instead of one batch per day.
+  for (let i = 0; i < RATE_LIMIT_CLEANUP_MAX_BATCHES; i++) {
+    const result = await env.DB.prepare(
+      `DELETE FROM rate_limits
+       WHERE rowid IN (
+         SELECT rowid FROM rate_limits WHERE bucket < ? ORDER BY rowid LIMIT ?
+       )`,
+    ).bind(cutoffBucket, RATE_LIMIT_CLEANUP_BATCH_SIZE).run();
+    if ((result.meta?.changes ?? 0) < RATE_LIMIT_CLEANUP_BATCH_SIZE) break;
+  }
 }
 
 async function requestCode(

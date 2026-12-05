@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { handleRequest, serverDayFor } from "../src/index.ts";
+import worker, { handleRequest, serverDayFor } from "../src/index.ts";
 import { hashSecret } from "../src/crypto.ts";
 import { FakeEmailSender } from "../src/email.ts";
 import { FakePaddleClient, FetchPaddleClient } from "../src/paddle.ts";
@@ -454,6 +454,55 @@ describe("account, auth, quota, billing, and deletion", () => {
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM usage_daily WHERE account_id = ?").bind(account.id).first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM usage_events WHERE account_id = ?").bind(account.id).first().count).toBe(0);
     expect(env.DB.prepare("SELECT COUNT(*) AS count FROM reconcile_events WHERE account_id = ?").bind(account.id).first().count).toBe(0);
+  });
+});
+
+describe("scheduled rate-limit cleanup", () => {
+  async function runCron(targetEnv = env) {
+    const pending = [];
+    await worker.scheduled({ scheduledTime: now * 1000 }, targetEnv, {
+      waitUntil(promise) { pending.push(promise); },
+    });
+    await Promise.all(pending);
+  }
+
+  it("deletes only complete windows older than 24 hours using the configured window size", async () => {
+    const window = 600;
+    now += 123;
+    const cutoff = Math.floor((now - 86400) / window);
+    const current = Math.floor(now / window);
+    const insert = env.DB.prepare("INSERT INTO rate_limits (bucket_key, bucket, count) VALUES (?, ?, ?)");
+    env.DB.batch([
+      insert.bind("ip:test", cutoff - 1, 3),
+      insert.bind("ip:test", cutoff, 4),
+      insert.bind("ip:test", cutoff + 1, 5),
+      insert.bind("ip:test", current, 6),
+    ]);
+
+    await runCron({ ...env, AUTH_REQUEST_WINDOW_SECONDS: String(window) });
+
+    expect(env.DB.prepare("SELECT bucket, count FROM rate_limits ORDER BY bucket").all().results).toEqual([
+      { bucket: cutoff, count: 4 },
+      { bucket: cutoff + 1, count: 5 },
+      { bucket: current, count: 6 },
+    ]);
+  });
+
+  it("drains a backlog larger than one 1000-row batch in a single daily run", async () => {
+    const window = Number(env.AUTH_REQUEST_WINDOW_SECONDS);
+    const expired = Math.floor((now - 86400) / window) - 1;
+    const current = Math.floor(now / window);
+    const insert = env.DB.prepare("INSERT INTO rate_limits (bucket_key, bucket, count) VALUES (?, ?, ?)");
+    insert.bind("ip:current", current, 2).run();
+    for (let index = 0; index < 2500; index += 1) {
+      insert.bind(`ip:expired-${index}`, expired, 1).run();
+    }
+
+    await runCron();
+
+    expect(env.DB.prepare("SELECT bucket_key, bucket, count FROM rate_limits").all().results).toEqual([
+      { bucket_key: "ip:current", bucket: current, count: 2 },
+    ]);
   });
 });
 
